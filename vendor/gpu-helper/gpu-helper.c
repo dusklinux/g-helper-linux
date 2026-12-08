@@ -94,6 +94,13 @@
  *       restricted to the known GPU / eGPU ACPI device IDs; ctrl_param is the
  *       data value. wmi-probe DSTS-reads all whitelisted IDs, one line each.
  *
+ *   ec-fanctl
+ *       Manual fan loop over the ASUS EC HealthyTable (the MyASUS fan test
+ *       path), on ports 0x25C/0x25D or HID 0B05:4543. Stdin: "probe",
+ *       "set <d0> [<d1> [<d2>]]" (duty 0-255 per fan), "quit". One reply
+ *       line per command. Quit, EOF, a signal or 5 s without a command
+ *       hands the fans back to the BIOS.
+ *
  *   lenovo-flip-to-start <0|1>
  *       Write the Lenovo "Flip to Start" FBSWIF UEFI variable (power on when
  *       the lid opens). Hardcoded variable path; clears the efivarfs
@@ -105,6 +112,11 @@
  *       [-150, 0] (undervolt only). Prints the decoded readback ("core=<mv>
  *       cache=<mv>") so the caller can verify the offset took effect (a
  *       firmware-locked mailbox reads back 0). Non-persistent; resets on reboot.
+ *
+ *   msr-uv lock
+ *       Print "oc_lock=<0|1> uvp=<0|1>": Overclocking Lock (MSR 0x194 bit 20) and
+ *       Undervolt Protection (MSR 0x195 bit 1). Either one makes the firmware
+ *       refuse an undervolt. Read-only; a bit that cannot be read prints 0.
  *
  *
  * Sudoers (installed by install.sh, bare path = any subcommand/args):
@@ -212,6 +224,8 @@ int main(int argc, char **argv)
             return do_wmi_devs(argc, argv);
         if (strcmp(argv[1], "wmi-probe") == 0)
             return do_wmi_probe();
+        if (strcmp(argv[1], "ec-fanctl") == 0)
+            return do_ec_fanctl();
         if (strcmp(argv[1], "msr-uv") == 0)
             return do_msr_uv(argc, argv);
         if (strcmp(argv[1], "lenovo-flip-to-start") == 0)

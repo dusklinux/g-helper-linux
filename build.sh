@@ -10,24 +10,30 @@ DIST_DIR="$SCRIPT_DIR/dist"
 PUBLISH_DIR="$SRC_DIR/bin/Release/net10.0/linux-x64/publish"
 
 USE_AOT=1
+USE_NATIVE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-aot|--fast|-f)
             USE_AOT=0
             ;;
+        --native)
+            USE_NATIVE=1
+            ;;
         -h|--help)
             cat <<EOF
-Usage: $0 [--no-aot|--fast|-f]
+Usage: $0 [--no-aot|--fast|-f] [--native]
 
 Modes:
-  (default)            Full Native AOT build. Single 16MB compressed binary
-                       in dist/ghelper. Takes ~2 min.
-  --no-aot, --fast,-f  Fast iteration build. Skips AOT/trimming/UPX. dist/
+  (default)            Full Native AOT build (x86-64-v3, ISO-portable).
+                       Single uncompressed binary in dist/ghelper.
+  --no-aot, --fast,-f  Fast iteration build. Skips AOT/trimming. dist/
                        becomes a folder (~80MB) containing ghelper + DLLs.
                        Incremental rebuilds (~5-10s after first run).
 
 Other flags:
-  -h, --help           Show this message.
+  --native             Target host CPU (-march=native / IlcInstructionSet=native)
+                       instead of portable x86-64-v3.
+  -h|--help           Show this message.
 EOF
             exit 0
             ;;
@@ -40,11 +46,17 @@ EOF
     shift
 done
 
+if (( USE_NATIVE )); then
+    TARGET_ARCH="native"
+else
+    TARGET_ARCH="x86-64-v3"
+fi
+
 echo "=== G-Helper Linux Build ==="
 if (( USE_AOT )); then
-    echo "    Mode: Native AOT"
+    echo "    Mode: Native AOT (arch: $TARGET_ARCH)"
 else
-    echo "    Mode: Fast (no AOT, no trim, no UPX)"
+    echo "    Mode: Fast (no AOT, no trim)"
 fi
 echo ""
 
@@ -124,12 +136,12 @@ if command -v cc &>/dev/null; then
     (
         cd "$GPU_HELPER_DIR"
         HELPER_SRCS="process_ops.c nvidia_ops.c pci_ops.c \
-                     wmi_ops.c msr_ops.c lenovo_ops.c"
+                     wmi_ops.c ec_ops.c msr_ops.c lenovo_ops.c"
         MOLD_FLAG=""
         if command -v mold &>/dev/null; then
             MOLD_FLAG="-fuse-ld=mold"
         fi
-        cc -march=native -O2 -pipe -fno-plt -fexceptions -fstack-clash-protection -fcf-protection \
+        cc -march="$TARGET_ARCH" -O2 -pipe -fno-plt -fexceptions -fstack-clash-protection -fcf-protection \
            -Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now $MOLD_FLAG -flto=auto \
            -Wall -Wno-unused-result -DNDEBUG \
            -o gpu-helper gpu-helper.c $HELPER_SRCS \
@@ -173,16 +185,25 @@ rm -rf "$EMBED_DIR"
 mkdir -p "$EMBED_DIR"
 
 NUGET_DIR="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+ASSETS_JSON="$SRC_DIR/obj/project.assets.json"
 for lib_spec in \
     "libSkiaSharp.so:skiasharp.nativeassets.linux:runtimes/linux-x64/native/libSkiaSharp.so" \
     "libHarfBuzzSharp.so:harfbuzzsharp.nativeassets.linux:runtimes/linux-x64/native/libHarfBuzzSharp.so"; do
     IFS=':' read -r lib_name pkg_name pkg_path <<< "$lib_spec"
-    # Find the latest version directory for this package
-    pkg_dir=$(find "$NUGET_DIR/$pkg_name" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -1)
+    pkg_dir=""
+    if [[ -f "$ASSETS_JSON" ]]; then
+        pkg_ver=$(grep -ioE "\"${pkg_name}/[^\"]+\"" "$ASSETS_JSON" | head -1 | sed -E 's|.*/([^"]+)".*|\1|')
+        if [[ -n "$pkg_ver" && -d "$NUGET_DIR/$pkg_name/$pkg_ver" ]]; then
+            pkg_dir="$NUGET_DIR/$pkg_name/$pkg_ver"
+        fi
+    fi
+    if [[ -z "$pkg_dir" ]]; then
+        pkg_dir=$(find "$NUGET_DIR/$pkg_name" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -1)
+    fi
     if [[ -n "$pkg_dir" && -f "$pkg_dir/$pkg_path" ]]; then
         cp "$pkg_dir/$pkg_path" "$EMBED_DIR/$lib_name"
         strip --strip-unneeded "$EMBED_DIR/$lib_name" 2>/dev/null || true
-        echo "  Embedded $lib_name: $(du -sh "$EMBED_DIR/$lib_name" | cut -f1) (stripped)"
+        echo "  Embedded $lib_name ($(basename "$pkg_dir")): $(du -sh "$EMBED_DIR/$lib_name" | cut -f1) (stripped)"
     fi
 done
 
@@ -194,8 +215,8 @@ fi
 
 # Publish
 if (( USE_AOT )); then
-    echo "[3/4] Compiling native AOT binary for host CPU (-march=native)..."
-    dotnet publish "$SRC_DIR" -c Release --no-restore -p:IlcInstructionSet=native 2>&1 \
+    echo "[3/4] Compiling native AOT binary (IlcInstructionSet=$TARGET_ARCH)..."
+    dotnet publish "$SRC_DIR" -c Release --no-restore -p:IlcInstructionSet="$TARGET_ARCH" 2>&1 \
         | grep -v "^.*error : Deleting file" || true
 else
     echo "[3/4] Compiling (fast mode, no AOT)..."
@@ -226,20 +247,6 @@ else
     cp -r "$PUBLISH_DIR/." "$DIST_DIR/"
 fi
 chmod +x "$DIST_DIR/ghelper"
-
-# UPX compression (AOT mode only — pointless on a folder of DLLs).
-if (( USE_AOT )); then
-    if command -v upx &>/dev/null; then
-        echo "[5/5] Compressing with UPX..."
-        upx --best --lzma "$DIST_DIR/ghelper" 2>&1 | tail -1 || true
-    else
-        echo ""
-        echo "NOTE: upx not found — binary will not be compressed."
-        echo "  Install with: sudo apt install upx-ucl"
-    fi
-else
-    echo "[5/5] Skipping UPX (fast mode)"
-fi
 
 
 

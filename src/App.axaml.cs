@@ -139,14 +139,6 @@ public class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
-        // Exit if another ghelper is already running
-        if (!TryAcquireSingleInstanceLock())
-        {
-            Console.Error.WriteLine("g-helper: another instance is already running - exiting");
-            Environment.Exit(0);
-            return;
-        }
-
         // Initialize Linux platform backends
         InitializePlatform();
 
@@ -200,12 +192,17 @@ public class App : Application
             // Start hotkey listener
             StartHotkeyListener();
 
-            // Command socket for follow-up "ghelper --osk" invocations, and
-            // the keyboard itself when this startup was osk-initiated.
+            // Restore Fn Lock after the UI and input services are ready.
+            if (AppConfig.Is("fnlock_enabled"))
+                StartFnLock(AppConfig.Get("fnlock_on", 1) == 1);
+
+            // Command socket for follow-up "ghelper" / "ghelper --osk" invocations.
             CommandIpc.StartServer(cmd =>
             {
                 if (cmd == "toggle-osk")
                     Avalonia.Threading.Dispatcher.UIThread.Post(ToggleOskWindow);
+                else if (cmd == "show")
+                    Avalonia.Threading.Dispatcher.UIThread.Post(ShowMainWindow);
             });
             if (oskStart)
                 Avalonia.Threading.Dispatcher.UIThread.Post(ToggleOskWindow);
@@ -218,11 +215,21 @@ public class App : Application
             if (!gameMode)
                 OfferSteamShortcutOnce();
 
-            // Apply saved performance mode on startup
-            Mode?.SetPerformanceMode();
+            // Apply saved performance mode off the UI thread so the first frame opens immediately.
+            Task.Run(() =>
+            {
+                try
+                { Mode?.SetPerformanceMode(); }
+                catch (Exception ex) { Logger.WriteLine("Startup SetPerformanceMode failed", ex); }
+                UpdateTrayIcon();
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => MainWindowInstance?.RefreshPerformanceMode());
+            });
 
             // Re-apply saved battery charge limit on startup
             Battery.BatteryControl.AutoBattery(init: true);
+
+            // Re-apply auto refresh rate on startup off the UI thread
+            Task.Run(() => AutoScreen(init: true));
 
             // Init fan sensor defaults for model-specific RPM formatting
             Fan.FanSensorControl.InitFanMax();
@@ -310,6 +317,10 @@ public class App : Application
                 Power.MonitorWoke += OnMonitorWoke;
             }
 
+            // Started on battery: stop nvidia-powerd immediately instead of waiting for next unplug.
+            if (AppConfig.Is("nvidia_powerd_battery") && !(Power?.IsOnAcPower() ?? true))
+                Task.Run(() => Gpu.GPUModeControl.ApplyNvidiaPowerdPolicy(false));
+
             // Apply pending GPU mode from config (e.g., Eco scheduled for reboot)
             // Then apply auto GPU mode if Optimized is enabled
             // Run on background thread - SetGpuEco can block for 30-60 seconds
@@ -325,17 +336,28 @@ public class App : Application
                     if (File.Exists(RecoveryMarkerPath))
                     {
                         string reason = File.ReadAllText(RecoveryMarkerPath).Trim();
-                        Logger.WriteLine($"Boot recovery detected: {reason}");
-                        System?.ShowNotification(Labels.Get("gpu_mode"),
-                            Labels.Get("gpu_reset_standard"),
-                            "dialog-warning");
+                        // Notify once per marker: deleting it may fail without root.
+                        if (AppConfig.GetString("gpu_recovery_seen") != reason)
+                        {
+                            Logger.WriteLine($"Boot recovery detected: {reason}");
+                            System?.ShowNotification(Labels.Get("gpu_mode"),
+                                Labels.Get("gpu_reset_standard"),
+                                "dialog-warning");
+                            AppConfig.Set("gpu_recovery_seen", reason);
+                        }
                         try
-                        { File.Delete(RecoveryMarkerPath); }
+                        {
+                            File.Delete(RecoveryMarkerPath);
+                            AppConfig.Set("gpu_recovery_seen", "");
+                        }
                         catch (Exception delEx)
                         {
                             Logger.WriteLine($"Could not delete recovery marker: {delEx.Message}");
-                            // Non-fatal - marker will be shown again next launch but that's acceptable
                         }
+                    }
+                    else if (!string.IsNullOrEmpty(AppConfig.GetString("gpu_recovery_seen")))
+                    {
+                        AppConfig.Set("gpu_recovery_seen", "");
                     }
                 }
                 catch (Exception ex)
@@ -626,10 +648,10 @@ public class App : Application
 
     /// <summary>
     /// Auto-switch screen refresh rate based on AC/battery power.
-    /// AC → max refresh + overdrive ON, Battery → 60Hz + overdrive OFF.
-    /// Called on power state change and when user enables auto mode.
+    /// AC → max refresh + overdrive ON, Battery → 60Hz (lowest rate if panel lacks 60Hz) + overdrive OFF.
+    /// Called on power state change, at startup, and when user enables auto mode.
     /// </summary>
-    public void AutoScreen()
+    public void AutoScreen(bool init = false)
     {
         if (!AppConfig.Is("screen_auto"))
         {
@@ -654,15 +676,18 @@ public class App : Application
             Wmi?.SetPanelOverdrive(true);
             AppConfig.Set("panel_od", 1);
             Logger.WriteLine($"AutoScreen: AC power -> {maxHz}Hz + overdrive ON");
-            System?.ShowNotification(Labels.Get("display"), Labels.Format("auto_screen_ac", maxHz), "video-display");
+            if (!init)
+                System?.ShowNotification(Labels.Get("display"), Labels.Format("auto_screen_ac", maxHz), "video-display");
         }
         else
         {
-            display.SetRefreshRate(60);
+            int lowHz = rates.Count == 0 || rates.Contains(60) ? 60 : rates.Min();
+            display.SetRefreshRate(lowHz);
             Wmi?.SetPanelOverdrive(false);
             AppConfig.Set("panel_od", 0);
-            Logger.WriteLine("AutoScreen: Battery -> 60Hz + overdrive OFF");
-            System?.ShowNotification(Labels.Get("display"), Labels.Get("auto_screen_battery"), "video-display");
+            Logger.WriteLine($"AutoScreen: Battery -> {lowHz}Hz + overdrive OFF");
+            if (!init)
+                System?.ShowNotification(Labels.Get("display"), Labels.Format("auto_screen_battery", lowHz), "video-display");
         }
 
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -705,6 +730,7 @@ public class App : Application
 
             trayIcon.Clicked += (_, _) => ToggleMainWindow();
             TrayIconInstance = trayIcon;
+            TrayIcon.SetIcons(this, new TrayIcons { trayIcon });
 
             TraySystemMonitor.Start(trayIcon, () => ToggleMainWindow());
 
@@ -936,6 +962,15 @@ public class App : Application
         }
 
         // Nothing visible → show main window only
+        ShowMainWindow();
+    }
+
+    /// <summary>Show and focus the main window (tray click or second launch).</summary>
+    public static void ShowMainWindow()
+    {
+        if (Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+            return;
+
         if (MainWindowInstance == null || MainWindowInstance.PlatformImpl == null)
         {
             MainWindowInstance = new MainWindow();
@@ -944,7 +979,8 @@ public class App : Application
             desktop.MainWindow = MainWindowInstance;
         }
 
-        WindowPositioner.BottomRight(MainWindowInstance);
+        if (!MainWindowInstance.IsVisible)
+            WindowPositioner.BottomRight(MainWindowInstance);
         MainWindowInstance.Show();
         MainWindowInstance.Activate();
     }
@@ -1169,6 +1205,10 @@ public class App : Application
             if (savedOd >= 0)
                 Wmi?.SetPanelOverdrive(savedOd == 1);
 
+            // Re-assert manual EC fan control immediately after resume so the
+            // EC does not stay in BIOS mode until the next 1 s timer tick.
+            Fan.ManualFanService.Nudge();
+
             // Restore keyboard brightness (firmware may reset on suspend).
             try
             { USB.Aura.ApplyConfiguredBrightness("Resume"); }
@@ -1207,12 +1247,7 @@ public class App : Application
             return;
         try
         {
-            bool onAc = Power?.IsOnAcPower() ?? true;
-            int level = onAc
-                ? Helpers.AppConfig.Get("keyboard_brightness_ac", -1)
-                : Helpers.AppConfig.Get("keyboard_brightness", -1);
-            if (level < 0)
-                level = Helpers.AppConfig.Get("keyboard_brightness", -1);
+            int level = USB.Aura.ConfiguredBrightness();
             if (level < 0)
                 level = Wmi?.KbdMaxBrightness ?? 3;
             if (level > 0)
@@ -1239,12 +1274,7 @@ public class App : Application
         {
             try
             {
-                bool onAc = Power?.IsOnAcPower() ?? true;
-                int level = onAc
-                    ? Helpers.AppConfig.Get("keyboard_brightness_ac", -1)
-                    : Helpers.AppConfig.Get("keyboard_brightness", -1);
-                if (level < 0)
-                    level = Helpers.AppConfig.Get("keyboard_brightness", -1);
+                int level = USB.Aura.ConfiguredBrightness();
                 if (level < 0)
                     level = Wmi?.KbdMaxBrightness ?? 3;
                 if (level > 0)
@@ -1369,6 +1399,9 @@ public class App : Application
         { GHelper.Linux.Input.NumberPad.Stop(); }
         catch { }
         try
+        { GHelper.Linux.Fan.ManualFanService.Stop(); }
+        catch { }
+        try
         { Input?.Dispose(); }
         catch { }
         try
@@ -1403,6 +1436,7 @@ public class App : Application
         GHelper.Linux.Input.GamepadNav.Stop();
         AnimeMatrix?.Dispose();
         GHelper.Linux.Input.NumberPad.Stop();
+        GHelper.Linux.Fan.ManualFanService.Stop();
         Platform.Linux.StatusLed.Shutdown();
         Input?.Dispose();
         Wmi?.Dispose();
@@ -1412,15 +1446,19 @@ public class App : Application
 
     /// <summary>
     /// Starts or stops the remapper and refreshes MainWindow button + tray menu header.
-    /// State is held entirely in <see cref="FnLock"/>.IsActive - there is no
-    /// persisted enable flag, matching Windows g-helper's "off by default"
+    /// Remembers explicit user changes; shutdown and internal restarts do not clear
+    /// the saved preference. New installations still default to off.
     /// </summary>
     public static void SetFnLockEnabled(bool enabled)
     {
         if (enabled)
             StartFnLock();
         else
+        {
             StopFnLock();
+            AppConfig.Set("fnlock_enabled", 0);
+            AppConfig.Flush();
+        }
         RefreshTrayFnLockHeader();
     }
 
@@ -1446,16 +1484,22 @@ public class App : Application
     /// and wires OSD/tray refresh callbacks. Idempotent; returns early if
     /// already running.
     /// </summary>
-    public static void StartFnLock()
+    public static void StartFnLock(bool fnLockOn = true)
     {
         if (FnLock != null && FnLock.IsActive)
+        {
+            // The hotkey can leave the remapper running in F-key passthrough.
+            FnLock.FnLockOn = true;
             return;
+        }
 
         if (FnLock == null)
         {
             FnLock = new FnLockRemapper();
             FnLock.FnLockChanged += isOn =>
             {
+                if (FnLock.IsActive)
+                    SaveFnLockOn(isOn);
                 string title = Labels.Get("fnlock_tray_label");
                 string body = isOn ? Labels.Get("fnlock_osd_on") : Labels.Get("fnlock_osd_off");
                 System?.ShowNotification(title, body, "preferences-desktop-keyboard");
@@ -1485,10 +1529,8 @@ public class App : Application
             return;
         }
 
-        // User clicked to turn fn-lock ON, so start in media-keys mode. The
-        // remapper boolean defaults to false at construction; we set it
-        // explicitly here so the OSD/tray reflect ON immediately on first start.
-        FnLock.FnLockOn = true;
+        // UI callers start in media-keys mode; startup restores the saved one.
+        FnLock.FnLockOn = fnLockOn;
         FnLock.SetToggleHotkey(
             (ushort)AppConfig.Get("fnlock_modifier", EvdevInterop.KEY_LEFTMETA),
             (ushort)AppConfig.Get("fnlock_key", EvdevInterop.KEY_F2));
@@ -1511,10 +1553,19 @@ public class App : Application
             return;
         }
 
+        AppConfig.Set("fnlock_enabled", 1);
+        SaveFnLockOn(FnLock.FnLockOn);
+
         // Make sure the main-window button + tray menu header show up immediately.
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             MainWindowInstance?.RefreshFnLockButton());
         RefreshTrayFnLockHeader();
+    }
+
+    private static void SaveFnLockOn(bool on)
+    {
+        AppConfig.Set("fnlock_on", on ? 1 : 0);
+        AppConfig.Flush();
     }
 
     /// <summary>Stop and release the fn-lock remapper. Idempotent.</summary>
@@ -1538,7 +1589,7 @@ public class App : Application
     /// instance is already running. Uses XDG_RUNTIME_DIR (per-user) to avoid
     /// multi-user conflicts. The OS releases the lock automatically on exit/crash.
     /// </summary>
-    private static bool TryAcquireSingleInstanceLock()
+    internal static bool TryAcquireSingleInstanceLock()
     {
         string lockDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR") ?? "/tmp";
         string lockPath = Path.Combine(lockDir, "ghelper.lock");

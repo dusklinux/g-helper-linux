@@ -140,7 +140,7 @@
                                       SelectionChanged="ComboRearLight_Changed" />
                             <Border Grid.Column="2" x:Name="swatchRearColor"
                                     Width="32" Height="24" Margin="4,0,0,0"
-                                    Background="White" BorderBrush="#666" BorderThickness="1"
+                                    Background="White" BorderBrush="{DynamicResource SeparatorColor}" BorderThickness="1"
                                     Cursor="Hand" PointerPressed="SwatchRearColor_PointerPressed" />
                         </Grid>
                     </StackPanel>
@@ -322,6 +322,13 @@
                               Margin="0,4"
                               IsCheckedChanged="CheckBootSound_Changed" />
 
+                    <CheckBox x:Name="checkManualFan" Content="Manual fan control (experimental)"
+                              Margin="0,4" IsVisible="False"
+                              IsCheckedChanged="CheckManualFan_Changed" />
+                    <TextBlock x:Name="labelManualFanHint" Classes="label-dim"
+                               Text="" FontSize="10" Margin="20,0,0,4"
+                               TextWrapping="Wrap" IsVisible="False" />
+
                     <CheckBox x:Name="checkMcuPowersave" Content="MCU Power Saving (USB autosuspend)"
                               Margin="0,4" IsVisible="False"
                               IsCheckedChanged="CheckMcuPowersave_Changed" />
@@ -497,14 +504,14 @@
                                 Width="28" Height="22"
                                 Margin="2,0" Padding="0"
                                 BorderThickness="1"
-                                BorderBrush="#555555"
+                                BorderBrush="{DynamicResource SeparatorColor}"
                                 ToolTip.Tip="Background color"
                                 Click="BtnCpuTrayBg_Click" />
                         <Button Grid.Column="2" x:Name="btnCpuTrayText"
                                 Width="28" Height="22"
                                 Margin="2,0" Padding="0"
                                 BorderThickness="1"
-                                BorderBrush="#555555"
+                                BorderBrush="{DynamicResource SeparatorColor}"
                                 ToolTip.Tip="Text color"
                                 Click="BtnCpuTrayText_Click" />
                         <CheckBox Grid.Column="3" x:Name="checkCpuTrayTransparent"
@@ -524,14 +531,14 @@
                                 Width="28" Height="22"
                                 Margin="2,0" Padding="0"
                                 BorderThickness="1"
-                                BorderBrush="#555555"
+                                BorderBrush="{DynamicResource SeparatorColor}"
                                 ToolTip.Tip="Background color"
                                 Click="BtnGpuTrayBg_Click" />
                         <Button Grid.Column="2" x:Name="btnGpuTrayText"
                                 Width="28" Height="22"
                                 Margin="2,0" Padding="0"
                                 BorderThickness="1"
-                                BorderBrush="#555555"
+                                BorderBrush="{DynamicResource SeparatorColor}"
                                 ToolTip.Tip="Text color"
                                 Click="BtnGpuTrayText_Click" />
                         <CheckBox Grid.Column="3" x:Name="checkGpuTrayTransparent"

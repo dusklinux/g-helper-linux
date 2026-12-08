@@ -32,7 +32,6 @@ public class LinuxAsusWmi : IHardwareControl
     private string? _asusBaseHwmonDir;     // Base ASUS hwmon (temps, etc.)
     private string? _cpuTempHwmonDir;      // CPU temperature hwmon (coretemp/k10temp)
     private string? _batteryDir;
-    private Thread? _eventThread;
     private volatile bool _eventListening;
     private readonly List<FileStream> _eventStreams = new();  // Track open evdev streams for Dispose()
 
@@ -266,30 +265,35 @@ public class LinuxAsusWmi : IHardwareControl
         if (path == null)
             return; // ModeControl still sets platform_profile directly when this attr is absent
 
-        if (_lastThrottlePolicy == mode)
+        if (_lastThrottlePolicy == mode && SysfsHelper.ReadInt(path, -1) == mode)
             return;
 
-        SysfsHelper.WriteInt(path, mode);
-        _lastThrottlePolicy = mode;
+        if (SysfsHelper.WriteInt(path, mode))
+            _lastThrottlePolicy = mode;
     }
 
     // Fan control
 
     public int GetFanRpm(int fanIndex)
     {
-        // Use the hwmon that has fan*_input files (RPM sensors)
+        // Use the hwmon that has fan*_input files (RPM sensors).
+        // rpm == 0 is a valid stopped-fan reading (zero-RPM mode) and MUST return
+        // immediately instead of falling through to nvidia-smi (which wakes D3cold).
         var hwmon = _asusFanRpmHwmonDir ?? _asusBaseHwmonDir;
         if (hwmon != null)
         {
             int rpm = SysfsHelper.ReadInt(
                 Path.Combine(hwmon, $"fan{fanIndex + 1}_input"), -1);
-            if (rpm > 0)
+            if (rpm >= 0)
                 return rpm;
         }
 
-        // For GPU fan (index 1), try nvidia-smi as fallback (only if NVIDIA driver is loaded)
-        // nvidia-smi returns percentage, we return -2 to indicate "percentage mode"
-        if (fanIndex == 1 && Directory.Exists("/sys/module/nvidia"))
+        // For GPU fan (index 1), try nvidia-smi only when hwmon sensor is absent
+        // and the dGPU is actively awake (never wake D3cold or probe during a switch).
+        if (fanIndex == 1
+            && !Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
+            && !Gpu.NVidia.GpuQueryGate.IsPaused
+            && Directory.Exists("/sys/module/nvidia"))
         {
             try
             {
@@ -380,6 +384,8 @@ public class LinuxAsusWmi : IHardwareControl
             return;
 
         int pwmIndex = fanIndex + 1;
+        // Kernel 7.4+ rejects falling curves with EINVAL: clamp monotonically.
+        byte[] clamped = Fan.ManualFanMath.ClampMonotonic(curve);
 
         // Write all curve data points FIRST.
         // Each sysfs write to auto_point files updates the in-kernel fan_curve_data struct
@@ -389,12 +395,12 @@ public class LinuxAsusWmi : IHardwareControl
             // Temperature: asus_custom_fan_curve sysfs uses raw degrees (NOT millidegrees)
             SysfsHelper.WriteInt(
                 Path.Combine(_asusFanCurveHwmonDir, $"pwm{pwmIndex}_auto_point{i + 1}_temp"),
-                curve[i]);
+                clamped[i]);
 
             // Percentage 0-100 → PWM 0-255
             SysfsHelper.WriteInt(
                 Path.Combine(_asusFanCurveHwmonDir, $"pwm{pwmIndex}_auto_point{i + 1}_pwm"),
-                curve[8 + i] * 255 / 100);
+                clamped[8 + i] * 255 / 100);
         }
 
         // Enable custom curve: pwm_enable=1 sets data->enabled=true and calls
@@ -1089,37 +1095,48 @@ public class LinuxAsusWmi : IHardwareControl
 
     // PPT / Power limits
 
-    public void SetPptLimit(string attribute, int watts)
+    public bool SetPptLimit(string attribute, int watts)
     {
-        if (_lastWrittenInt.TryGetValue(attribute, out int prev) && prev == watts)
-            return;
+        // Lock: the FW-attr watcher thread reads this dictionary.
+        lock (_lastWrittenInt)
+        {
+            if (_lastWrittenInt.TryGetValue(attribute, out int prev) && prev == watts)
+                return false;
+        }
 
         // AMD: asus-wmi PPT sysfs is a no-op on some boards. Route through
         // the SMU directly when available, fall back to sysfs otherwise.
         if (RyzenPower.TrySetPpt(attribute, watts))
         {
-            _lastWrittenInt[attribute] = watts;
-            return;
+            lock (_lastWrittenInt)
+                _lastWrittenInt[attribute] = watts;
+            return true;
         }
 
-        // On dual-backend kernels (asus-nb-wmi + asus-armoury), we cannot predict which
-        // backend is functional for any given attribute. Write to ALL available paths
-        // legacy sysfs and firmware-attributes - so at least one succeeds.
-        // See: https://github.com/utajum/g-helper-linux/issues/23
+        // On dual-backend kernels (asus-nb-wmi + asus-armoury), write to ALL available paths.
+        bool written;
         var attrDef = AsusAttributes.FindByLegacyName(attribute);
         if (attrDef != null)
         {
-            SysfsHelper.WriteToAllBackends(attrDef, watts.ToString(), SysfsHelper.AsusWmiPlatform);
+            written = SysfsHelper.WriteToAllBackends(attrDef, watts.ToString(), SysfsHelper.AsusWmiPlatform);
         }
         else
         {
             // Fallback for unknown attributes: single resolved path
             var path = SysfsHelper.ResolveAttrPath(attribute, SysfsHelper.AsusWmiPlatform);
-            if (path != null)
-                SysfsHelper.WriteInt(path, watts);
+            written = path != null && SysfsHelper.WriteInt(path, watts);
         }
 
-        _lastWrittenInt[attribute] = watts;
+        // Cache only successful writes so a rejected write remains retryable.
+        if (!written)
+        {
+            Helpers.Logger.WriteLine($"SetPptLimit: {attribute}={watts} write failed, not caching");
+            return false;
+        }
+
+        lock (_lastWrittenInt)
+            _lastWrittenInt[attribute] = watts;
+        return true;
     }
 
     public AttrRange? GetAttributeRange(AttrDef attr) => AsusAttributeRange.Read(attr);
@@ -1135,6 +1152,16 @@ public class LinuxAsusWmi : IHardwareControl
         if (path == null)
             return -1;
         return SysfsHelper.ReadInt(path, -1);
+    }
+
+    /// <summary>
+    /// Drop the SetPptLimit dedupe cache. Writing platform_profile resets PPT
+    /// and nv_* limits in firmware while sysfs keeps stale values (#208).
+    /// </summary>
+    public void ForgetPptWrites()
+    {
+        lock (_lastWrittenInt)
+            _lastWrittenInt.Clear();
     }
 
     // Keyboard
@@ -1189,11 +1216,9 @@ public class LinuxAsusWmi : IHardwareControl
 
     /// <summary>
     /// Set TUF keyboard RGB power state via sysfs kbd_rgb_state attribute.
-    /// Controls which lighting states are active (boot/awake/sleep).
-    /// Format: space-separated byte array "cmd boot awake sleep keyboard"
-    /// Learned from asusctl: rog-aura/src/keyboard/power.rs TUF format
+    /// Format: "cmd boot awake sleep shutdown" (the 5th field controls S5 shutdown lighting).
     /// </summary>
-    public void SetKeyboardRgbState(bool boot, bool awake, bool sleep)
+    public void SetKeyboardRgbState(bool boot, bool awake, bool sleep, bool shutdown)
     {
         var statePath = Path.Combine(SysfsHelper.Leds, "asus::kbd_backlight", "kbd_rgb_state");
         if (!SysfsHelper.Exists(statePath))
@@ -1201,8 +1226,7 @@ public class LinuxAsusWmi : IHardwareControl
             Helpers.Logger.WriteLine($"kbd_rgb_state not available at {statePath}");
             return;
         }
-        // Protocol: [1, boot, awake, sleep, 1] - matches asusctl's TUF power state
-        string value = $"1 {(boot ? 1 : 0)} {(awake ? 1 : 0)} {(sleep ? 1 : 0)} 1";
+        string value = $"1 {(boot ? 1 : 0)} {(awake ? 1 : 0)} {(sleep ? 1 : 0)} {(shutdown ? 1 : 0)}";
         SysfsHelper.WriteAttribute(statePath, value);
     }
 
@@ -1262,41 +1286,42 @@ public class LinuxAsusWmi : IHardwareControl
     private int GetGpuTemp()
     {
         // Skip every NVIDIA read while the dGPU is suspended or idle with
-        // runtime PM on: probing it (hwmon/NVML/nvidia-smi) wakes it or keeps
-        // resetting its autosuspend timer. Fall through to the APU/amdgpu
-        // sensor instead.
+        // runtime PM on: probing it wakes it or resets its autosuspend timer.
         bool nvSkip = Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry();
+
+        // Readings at or above 125°C are sensor glitches; drop them.
+        const int MaxValidTemp = 125;
 
         // Try NVIDIA hwmon (cached lookup, no repeated filesystem scan)
         var nvidiaHwmon = nvSkip ? null : SysfsHelper.FindHwmonByName("nvidia");
         if (nvidiaHwmon != null)
         {
-            int temp = SysfsHelper.ReadInt(Path.Combine(nvidiaHwmon, "temp1_input"), -1);
-            if (temp > 0)
-                return temp / 1000;
+            int temp = SysfsHelper.ReadInt(Path.Combine(nvidiaHwmon, "temp1_input"), -1) / 1000;
+            if (temp > 0 && temp < MaxValidTemp)
+                return temp;
         }
 
         // Try amdgpu hwmon
         var amdHwmon = SysfsHelper.FindHwmonByName("amdgpu");
         if (amdHwmon != null)
         {
-            int temp = SysfsHelper.ReadInt(Path.Combine(amdHwmon, "temp1_input"), -1);
-            if (temp > 0)
-                return temp / 1000;
+            int temp = SysfsHelper.ReadInt(Path.Combine(amdHwmon, "temp1_input"), -1) / 1000;
+            if (temp > 0 && temp < MaxValidTemp)
+                return temp;
         }
 
-        // Fallback: NVML via gpu-helper (~5ms, no nvidia-smi fork)
+        // Fallback: NVML via gpu-helper (~5ms, cached 1s)
         int nvmlTemp = Gpu.NVidia.LinuxNvidiaGpuControl.GetTempViaNvml();
-        if (nvmlTemp > 0)
+        if (nvmlTemp > 0 && nvmlTemp < MaxValidTemp)
             return nvmlTemp;
 
         // Last resort: nvidia-smi fork (~200ms)
-        if (!nvSkip && Directory.Exists("/sys/module/nvidia"))
+        if (!nvSkip && !Gpu.NVidia.GpuQueryGate.IsPaused && Directory.Exists("/sys/module/nvidia"))
         {
             try
             {
                 var output = SysfsHelper.RunCommand("nvidia-smi", "--query-gpu=temperature.gpu --format=csv,noheader,nounits");
-                if (!string.IsNullOrWhiteSpace(output) && int.TryParse(output.Trim(), out int smiTemp) && smiTemp > 0)
+                if (!string.IsNullOrWhiteSpace(output) && int.TryParse(output.Trim(), out int smiTemp) && smiTemp > 0 && smiTemp < MaxValidTemp)
                     return smiTemp;
             }
             catch { }
@@ -1310,95 +1335,46 @@ public class LinuxAsusWmi : IHardwareControl
     public void SubscribeEvents()
     {
         _eventListening = true;
-        _eventThread = new Thread(EventLoop)
+        Task.Run(() =>
         {
-            Name = "AsusWmi-EventLoop",
-            IsBackground = true
-        };
-        _eventThread.Start();
+            RescanEventDevices();
+            lock (_eventStreams)
+                if (_eventStreams.Count == 0)
+                    Helpers.Logger.WriteLine("WARNING: Could not find any ASUS input device for hotkey events");
+        });
     }
 
-    private void EventLoop()
+    /// <summary>Start a reader for each ASUS input device not yet watched.</summary>
+    public void RescanEventDevices()
     {
-        // Find all ASUS input devices.
-        // On newer kernels with the 'asus' HID driver, hotkey events come from the
-        // USB N-KEY Device ("Asus Keyboard" = event8), NOT from "Asus WMI hotkeys" (event9).
-        // We listen on ALL discovered ASUS input devices simultaneously using poll().
-        var devices = FindAsusInputDevices();
-        if (devices.Count == 0)
-        {
-            Helpers.Logger.WriteLine("WARNING: Could not find any ASUS input device for hotkey events");
+        if (!_eventListening)
             return;
-        }
 
-        foreach (var dev in devices)
-            Helpers.Logger.WriteLine($"Listening for ASUS events on {dev}");
-
-        var streams = new List<FileStream>();
-        try
+        foreach (var dev in FindAsusInputDevices())
         {
-            foreach (var dev in devices)
+            FileStream fs;
+            lock (_eventStreams)
             {
+                if (_eventStreams.Any(s => s.Name == dev))
+                    continue;
                 try
                 {
-                    streams.Add(new FileStream(dev, FileMode.Open, FileAccess.Read, FileShare.Read));
+                    fs = new FileStream(dev, FileMode.Open, FileAccess.Read, FileShare.Read);
                 }
                 catch (Exception ex)
                 {
                     Helpers.Logger.WriteLine($"Could not open {dev}: {ex.Message}");
+                    continue;
                 }
+                _eventStreams.Add(fs);
             }
 
-            if (streams.Count == 0)
+            Helpers.Logger.WriteLine($"Listening for ASUS events on {dev}");
+            new Thread(() => ReadEventsFromStream(fs))
             {
-                Helpers.Logger.WriteLine("WARNING: Could not open any ASUS input devices");
-                return;
-            }
-
-            // Store references so Dispose() can close them to unblock reads
-            lock (_eventStreams)
-            {
-                _eventStreams.AddRange(streams);
-            }
-
-            // If only one device, use simple blocking read
-            if (streams.Count == 1)
-            {
-                ReadEventsFromStream(streams[0]);
-            }
-            else
-            {
-                // Multiple devices: read each in its own thread
-                var threads = new List<Thread>();
-                foreach (var stream in streams)
-                {
-                    var s = stream; // capture for closure
-                    var t = new Thread(() => ReadEventsFromStream(s))
-                    {
-                        Name = $"AsusWmi-Reader-{Path.GetFileName(s.Name)}",
-                        IsBackground = true
-                    };
-                    t.Start();
-                    threads.Add(t);
-                }
-                // Wait for all reader threads (they'll exit when _eventListening = false)
-                foreach (var t in threads)
-                    t.Join();
-            }
-        }
-        catch (Exception ex)
-        {
-            if (_eventListening)
-                Helpers.Logger.WriteLine("Event loop error", ex);
-        }
-        finally
-        {
-            foreach (var fs in streams)
-            {
-                try
-                { fs.Dispose(); }
-                catch { }
-            }
+                Name = $"AsusWmi-Reader-{Path.GetFileName(dev)}",
+                IsBackground = true
+            }.Start();
         }
     }
 
@@ -1467,6 +1443,12 @@ public class LinuxAsusWmi : IHardwareControl
         {
             if (_eventListening)
                 Helpers.Logger.WriteLine($"Reader error on {fs.Name}: {ex.Message}");
+        }
+        finally
+        {
+            lock (_eventStreams)
+                _eventStreams.Remove(fs);
+            fs.Dispose();
         }
     }
 
@@ -1673,7 +1655,6 @@ public class LinuxAsusWmi : IHardwareControl
             _eventStreams.Clear();
         }
 
-        _eventThread?.Join(500);
         _fwAttrWatchThread?.Join(500);
     }
 }

@@ -255,6 +255,10 @@
                                     <TextBlock x:Name="headerUndervolt" Classes="header" Text="Undervolting (Experimental)" Margin="0,0,0,4" />
                                     <TextBlock x:Name="labelUndervoltDesc" Classes="label-dim" TextWrapping="Wrap" Margin="0,0,0,8"
                                                Text="Curve Optimizer offset. More negative = lower voltage. Too-low values can cause instability or data corruption. Start small. Resets on reboot." />
+                                    <TextBlock x:Name="labelUndervoltLocked" Classes="label-dim"
+                                               Foreground="{DynamicResource AccentColor}"
+                                               TextWrapping="Wrap" Margin="0,0,0,8" IsVisible="False"
+                                               Text="Undervolting is locked by the BIOS on this laptop." />
 
                                     <Grid ColumnDefinitions="100,*,45" Margin="0,4">
                                         <TextBlock Grid.Column="0" x:Name="labelUndervoltCpu" Text="CPU"
@@ -414,7 +418,7 @@
 
                                 <TextBlock x:Name="labelGpuOcWarning" FontSize="10"
                                            TextWrapping="Wrap" Margin="0,0,0,4"
-                                           Foreground="#E0884B" IsVisible="False" Text="" />
+                                           Foreground="{DynamicResource AccentColor}" IsVisible="False" Text="" />
 
                                 <Grid x:Name="rowGpuClockLock" ColumnDefinitions="100,*,45" Margin="0,4" IsVisible="False">
                                     <CheckBox Grid.Column="0" x:Name="checkGpuClockLock" Content="Clock Lock"
@@ -569,6 +573,9 @@
                                   VerticalAlignment="Center"
                                   IsCheckedChanged="CheckApplyFans_Changed" />
                     </StackPanel>
+                    <!-- Direct EC manual fan follower: live duties or status -->
+                    <TextBlock x:Name="labelManualFanStatus" Classes="label-dim"
+                               Text="" FontSize="11" Margin="0,4,0,0" IsVisible="False" />
                 </StackPanel>
             </Border>
 
@@ -578,26 +585,26 @@
                                          Grid.Row="0"
                                          Margin="0,0,0,5"
                                          FanLabel="CPU Fan"
-                                         LineColor="#3AAEEF" />
+                                         LineColor="{DynamicResource AccentColor}" />
 
                 <controls:FanCurveChart x:Name="chartGPU"
                                          Grid.Row="1"
                                          Margin="0,5,0,0"
                                          FanLabel="GPU Fan"
-                                         LineColor="#FF2020" />
+                                         LineColor="{DynamicResource TextForeground}" />
 
                 <controls:FanCurveChart x:Name="chartMid"
                                          Grid.Row="2"
                                          Margin="0,5,0,0"
                                          FanLabel="Mid Fan"
-                                         LineColor="#44DD44"
+                                         LineColor="{DynamicResource TextDim}"
                                          IsVisible="False" />
 
                 <controls:FanCurveChart x:Name="chartXGM"
                                          Grid.Row="3"
                                          Margin="0,5,0,0"
                                          FanLabel="XG Mobile Fan"
-                                         LineColor="#FFA500"
+                                         LineColor="{DynamicResource TextDim}"
                                          IsVisible="False" />
             </Grid>
 

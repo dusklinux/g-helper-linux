@@ -103,6 +103,16 @@ public partial class MainWindow : Window
             App.MainWindowInstance = null;
         };
 
+        // ASUS/Logitech mice: show a button per connected mouse, update on hot-plug,
+        // refresh battery readings whenever the window regains focus.
+        Peripherals.PeripheralsProvider.DeviceChanged += () =>
+            Avalonia.Threading.Dispatcher.UIThread.Post(VisualizePeripherals);
+        Activated += (_, _) => Task.Run(() =>
+        {
+            Peripherals.PeripheralsProvider.RefreshBatteryForAllDevices();
+            Avalonia.Threading.Dispatcher.UIThread.Post(VisualizePeripherals);
+        });
+
         // Start sensor refresh + populate UI on every show. Opened fires on the
         // first show AND on Show() after a Hide(), unlike Loaded which fires
         // only once per Window lifetime. Pairing Opened with the Closing-Hide
@@ -147,16 +157,6 @@ public partial class MainWindow : Window
         RefreshSensorData();
         RefreshFooter();
         RefreshAllyPanel();
-
-        // ASUS mice: show a button per connected mouse, update on hot-plug,
-        // refresh battery readings whenever the window regains focus.
-        Peripherals.PeripheralsProvider.DeviceChanged += () =>
-            Avalonia.Threading.Dispatcher.UIThread.Post(VisualizePeripherals);
-        Activated += (_, _) => Task.Run(() =>
-        {
-            Peripherals.PeripheralsProvider.RefreshBatteryForAllDevices();
-            Avalonia.Threading.Dispatcher.UIThread.Post(VisualizePeripherals);
-        });
         VisualizePeripherals();
 
         // OSK header button: touch-first devices in desktop sessions only.
@@ -829,7 +829,10 @@ public partial class MainWindow : Window
         outerStack.Children.Add(btnClose);
 
         dialog.Content = outerStack;
-        dialog.ShowDialog(this);
+        if (IsVisible)
+            dialog.ShowDialog(this);
+        else
+            dialog.Show();
     }
 
     /// <summary>
@@ -940,11 +943,12 @@ public partial class MainWindow : Window
         var dgpuViewButton = new Button
         {
             Content = Labels.Get("gpu_dgpu_users_view"),
-            Background = new SolidColorBrush(Color.Parse("#3A3A3A")),
-            Foreground = new SolidColorBrush(Color.Parse("#FFFFFF")),
+            Background = Helpers.MatugenTheme.GetPanelBackgroundBrush(),
+            Foreground = Helpers.MatugenTheme.GetTextForegroundBrush(),
+            BorderBrush = Helpers.MatugenTheme.GetAccentBrush(),
+            BorderThickness = new Avalonia.Thickness(1),
             Padding = new Avalonia.Thickness(12, 6),
             CornerRadius = new Avalonia.CornerRadius(4),
-            BorderThickness = new Avalonia.Thickness(0),
             FontSize = 11,
             MinWidth = 70,
             Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
@@ -1011,12 +1015,14 @@ public partial class MainWindow : Window
         TextBlock? switchNowWarning = null;
         if (canSwitchNow)
         {
-            btnSwitchNow = MakeDialogButton(Labels.Get("gpu_driver_switch_now"), new SolidColorBrush(Color.Parse("#A82A2A")), Brushes.White, bold: true);
+            btnSwitchNow = MakeDialogButton(Labels.Get("gpu_driver_switch_now"), btnBgBrush, accentBrush, bold: true);
+            btnSwitchNow.BorderBrush = accentBrush;
+            btnSwitchNow.BorderThickness = new Avalonia.Thickness(1);
             btnSwitchNow.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch;
             switchNowWarning = new TextBlock
             {
                 Text = Labels.Get("gpu_driver_switch_now_warning"),
-                Foreground = new SolidColorBrush(Color.Parse("#E0A040")),
+                Foreground = accentBrush,
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap,
                 FontSize = 11,
                 LineHeight = 16,
@@ -1101,7 +1107,10 @@ public partial class MainWindow : Window
         dialog.Content = outerStack;
         dialog.Opened += (_, _) => holderRefreshTimer.Start();
         dialog.Closed += (_, _) => holderRefreshTimer.Stop();
-        dialog.ShowDialog(this);
+        if (IsVisible)
+            dialog.ShowDialog(this);
+        else
+            dialog.Show();
     }
 
     /// <summary>
@@ -1273,7 +1282,7 @@ public partial class MainWindow : Window
             };
         }
 
-        var btnRetry = MakeBtn(Labels.Get("gpu_kill_failure_retry"), new SolidColorBrush(Color.Parse("#A82A2A")), Brushes.White, bold: true);
+        var btnRetry = MakeBtn(Labels.Get("gpu_kill_failure_retry"), Helpers.MatugenTheme.GetAccentBrush(), Helpers.MatugenTheme.GetAccentForegroundBrush(), bold: true);
         var btnClose = MakeBtn(Labels.Get("cancel"), Helpers.MatugenTheme.GetPanelBackgroundBrush(), Helpers.MatugenTheme.GetTextDimBrush());
         btnRetry.Margin = new Avalonia.Thickness(0, 0, 6, 0);
         btnClose.Margin = new Avalonia.Thickness(6, 0, 0, 0);
@@ -1306,7 +1315,10 @@ public partial class MainWindow : Window
         outerStack.Children.Add(buttonPanel);
 
         dialog.Content = outerStack;
-        dialog.ShowDialog(this);
+        if (IsVisible)
+            dialog.ShowDialog(this);
+        else
+            dialog.Show();
     }
 
     private void ButtonEco_Click(object? sender, RoutedEventArgs e)
@@ -2570,7 +2582,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void ButtonFnLock_Click(object? sender, RoutedEventArgs e)
     {
-        bool currentlyOn = App.FnLock?.IsActive ?? false;
+        bool currentlyOn = (App.FnLock?.IsActive ?? false) && App.FnLock!.FnLockOn;
         App.SetFnLockEnabled(!currentlyOn);
         RefreshFnLockButton();
     }

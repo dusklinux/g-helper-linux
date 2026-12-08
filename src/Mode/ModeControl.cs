@@ -40,6 +40,10 @@ public class ModeControl
     {
         if (Helpers.AppConfig.IsAdvantageEdition())
             return 250;
+        // IsOnlyAIMAX must be checked before IsX13: ProArt PX13 (HN7306EA)
+        // matches both, but it needs 115W max, not 75W.
+        if (Helpers.AppConfig.IsOnlyAIMAX())
+            return 115;
         if (Helpers.AppConfig.IsX13())
             return 75;
         if (Helpers.AppConfig.IsAlly())
@@ -52,8 +56,6 @@ public class ModeControl
             return 93;
         if (Helpers.AppConfig.IsCPULight())
             return 90;
-        if (Helpers.AppConfig.IsOnlyAIMAX())
-            return 115;
         return 150; // default
     }
 
@@ -91,10 +93,19 @@ public class ModeControl
         catch { }
     }
 
+    private readonly object _setLock = new();
+
     /// <summary>
     /// Set performance mode and apply all associated settings.
     /// </summary>
-    public void SetPerformanceMode(int mode = -1, bool notify = false)
+    public void SetPerformanceMode(int mode = -1, bool notify = false, bool persist = true)
+    {
+        // Serialized: startup applies the saved mode off the UI thread.
+        lock (_setLock)
+            SetPerformanceModeLocked(mode, notify, persist);
+    }
+
+    private void SetPerformanceModeLocked(int mode, bool notify, bool persist)
     {
         int oldMode = Modes.GetCurrent();
         if (mode < 0)
@@ -102,14 +113,14 @@ public class ModeControl
         if (!Modes.Exists(mode))
             mode = 0;
 
-        Modes.SetCurrent(mode);
+        Modes.SetCurrent(mode, persist);
         int baseMode = Modes.GetBase(mode);
         int oldBaseMode = Modes.GetBase(oldMode);
 
         Helpers.Logger.WriteLine($"SetPerformanceMode: {Modes.GetName(mode)} (base={baseMode})");
 
         // 1. Set thermal policy
-        // Workaround for GA403/FA507XV: firmware doesn't properly reset power limits
+        // Workaround for GA403 2024 and FA507X/FA707X (XI/XU/XV): firmware doesn't properly reset power limits
         // when switching between custom modes with the same base. Briefly bounce to a
         // different base mode first, then switch to the target.
         bool needsReset = Helpers.AppConfig.IsResetRequired()
@@ -142,6 +153,10 @@ public class ModeControl
             _ => "balanced"
         };
         App.Power?.SetPlatformProfile(profile);
+
+        // Firmware resets PPT and nv_* limits on a profile write (asusctl
+        // ctrl_platform.rs), so AutoCpuPower/AutoGpuPower must re-write them.
+        (App.Wmi as Platform.Linux.LinuxAsusWmi)?.ForgetPptWrites();
 
         // Apply per-mode EPP override if set. Done after platform_profile
         // because changing the profile can reset EPP on amd/intel pstate.
@@ -301,9 +316,7 @@ public class ModeControl
     /// </summary>
     public void RefreshReapplyTimer()
     {
-        // Default 30 s for models whose EC silently resets the temp limit under load 
-        int defaultSeconds = Helpers.AppConfig.IsReapplyTempRequired() ? 30 : 0;
-        int seconds = Helpers.AppConfig.Get("reapply_time", defaultSeconds);
+        int seconds = Helpers.AppConfig.GetReapplyTime();
 
         if (seconds <= 0)
         {
@@ -336,14 +349,11 @@ public class ModeControl
         try
         {
             // Re-apply fan curves first so FANM=4 is set before PPT writes.
-            // Some firmware silently ignores PPT writes when not in manual
-            // fan mode. AutoFans sets FANM=4 when auto_apply_fans is ON;
-            // AutoCpuPower/AutoGpuPower call EnsureManualFanMode() themselves
-            // when auto_apply_fans is OFF.
+            // GPU tuning is intentionally excluded here: re-applying it every
+            // tick restarts nvidia-powerd and disrupts GPU power (#209).
             int mode = Modes.GetCurrent();
             AutoFans(mode);
             AutoCpuPower(mode);
-            AutoGpuPower(mode);
         }
         catch (Exception ex)
         {
@@ -388,38 +398,24 @@ public class ModeControl
         SetPerformanceMode(nextMode, notify: true);
     }
 
-    /// <summary>Auto-select mode based on AC/battery status.</summary>
+    /// <summary>Auto-select mode based on the power source: battery, AC adapter or USB-C charger.</summary>
     public void AutoPerformance(bool powerChanged = false)
     {
-        bool onAc = App.Power?.IsOnAcPower() ?? true;
-        int mode = Helpers.AppConfig.Get($"performance_{(onAc ? 1 : 0)}", -1);
+        int mode = ModeSlot.Read();
 
         if (mode >= 0)
             SetPerformanceMode(mode, powerChanged);
         else
-            SetPerformanceMode(Modes.GetCurrent());
+            SetPerformanceMode(Modes.GetCurrent(), persist: false);
     }
 
     /// <summary>Apply saved fan curves for the given mode.</summary>
     private void AutoFans(int mode)
     {
+        Fan.FanCurves.ApplyMode(mode);
+
         if (!Helpers.AppConfig.IsMode("auto_apply_fans"))
             return;
-
-        var wmi = App.Wmi;
-        if (wmi == null)
-            return;
-
-        int fanCount = wmi.FanCount;
-        for (int fan = 0; fan < fanCount; fan++)
-        {
-            byte[] curve = Helpers.AppConfig.GetFanConfig(fan);
-            if (curve.Length == 16)
-            {
-                wmi.SetFanCurve(fan, curve);
-                Helpers.Logger.WriteLine($"AutoFans: Applied fan {fan} curve for mode {mode}");
-            }
-        }
 
         // XG Mobile dock GPU fan (fan index 3) lives on the dock's HID bus,
         // not the laptop's WMI. Push our per-mode curve when the dock is
@@ -456,6 +452,17 @@ public class ModeControl
         }
     }
 
+    private static int SanitizeLimit(string key, PowerLimitBounds bounds)
+    {
+        int saved = Helpers.AppConfig.GetMode(key);
+        if (saved <= 0)
+            return -1;
+        int safe = bounds.Sanitize(saved, MinTotal);
+        if (safe > 0 && safe != saved)
+            Helpers.Logger.WriteLine($"AutoPower: {key}={saved}W outside {bounds.Min}-{bounds.Max}W, clamped to {safe}W");
+        return safe;
+    }
+
     /// <summary>Apply saved CPU power limits for the given mode (gated by per-mode auto_apply_power).</summary>
     private void AutoCpuPower(int mode)
     {
@@ -468,31 +475,25 @@ public class ModeControl
 
         // Some firmware (SPLX ACPI path) silently ignores PPT writes unless
         // the EC is in manual fan mode (FANM=4). When auto_apply_fans is ON,
-        // Phase 1 already called AutoFans() which sets FANM=4 via
-        // pwm_enable=1. When auto_apply_fans is OFF, ensure FANM=4 here
-        // before writing any PPT values.
+        // Phase 1 already called AutoFans(). When OFF, ensure FANM=4 here.
         if (!Helpers.AppConfig.IsMode("auto_apply_fans"))
             wmi.EnsureManualFanMode();
 
         int maxTotal = GetMaxTotal();
 
-        int pl1 = Helpers.AppConfig.GetMode("limit_slow");
-        int pl2 = Helpers.AppConfig.GetMode("limit_fast");
+        // Per-attribute bounds: firmware min_value/max_value when exposed by
+        // asus-armoury, falling back to the model table otherwise.
+        var pl1Bounds = PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptPl1Spl, MinTotal, maxTotal);
+        var pl2Bounds = PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptPl2Sppt, MinTotal, maxTotal);
 
-        // Validate against model-specific bounds (matches Windows G-Helper).
-        // <= MinTotal: a floor value is never real user intent, it is a
-        // poisoned config entry from a bogus firmware readback (issue #151);
-        // applying it hard-caps the CPU at its lowest clock.
-        if (pl1 > maxTotal || pl1 <= MinTotal)
-            pl1 = -1;
-        if (pl2 > maxTotal || pl2 <= MinTotal)
-            pl2 = -1;
+        int pl1 = SanitizeLimit("limit_slow", pl1Bounds);
+        int pl2 = SanitizeLimit("limit_fast", pl2Bounds);
 
         if (pl1 > 0)
         {
             wmi.SetPptLimit(Platform.Linux.AsusAttributes.PptPl1Spl, pl1);
             _customPower = pl1;
-            Helpers.Logger.WriteLine($"AutoPower: PL1 = {pl1}W (max={maxTotal}W)");
+            Helpers.Logger.WriteLine($"AutoPower: PL1 = {pl1}W ({pl1Bounds.Min}-{pl1Bounds.Max}W)");
         }
 
         if (pl2 > 0)
@@ -500,22 +501,9 @@ public class ModeControl
             wmi.SetPptLimit(Platform.Linux.AsusAttributes.PptPl2Sppt, pl2);
             if (pl2 > _customPower)
                 _customPower = pl2;
-            Helpers.Logger.WriteLine($"AutoPower: PL2 = {pl2}W (max={maxTotal}W)");
+            Helpers.Logger.WriteLine($"AutoPower: PL2 = {pl2}W ({pl2Bounds.Min}-{pl2Bounds.Max}W)");
         }
 
-        // APU SPPT / Platform SPPT - secondary AMD power tracking limits.
-        //
-        // On Windows, setting the ACPI thermal policy propagates internally to all PPT
-        // registers. On Linux with dual-backend kernels (asus-nb-wmi + asus-armoury),
-        // writing throttle_thermal_policy does NOT reliably update ppt_apu_sppt and
-        // ppt_platform_sppt - they can remain stuck at the previous mode's values
-        // (e.g. 5W from Silent mode) even after switching to Turbo.
-        //
-        // Since AMD firmware enforces min(all PPT limits), a 5W APU SPPT hard-caps
-        // performance regardless of PL1/PL2 being 93W. Mirror PL1/PL2 values here to
-        // ensure these secondary limits don't act as hidden bottlenecks.
-        //
-        // This matches asusctl's behavior of writing ALL PPT firmware-attributes.
         int apuPlatCeiling = Math.Max(pl1, pl2);  // never less than either primary limit
         if (apuPlatCeiling > 0)
         {
@@ -533,15 +521,14 @@ public class ModeControl
         }
 
         // fPPT (fast boost)
-        int fppt = Helpers.AppConfig.GetMode("limit_fppt");
-        if (fppt > maxTotal || fppt <= MinTotal)
-            fppt = -1;
+        var fpptBounds = PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptFppt, MinTotal, maxTotal);
+        int fppt = SanitizeLimit("limit_fppt", fpptBounds);
         if (fppt > 0 && wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.PptFppt))
         {
             wmi.SetPptLimit(Platform.Linux.AsusAttributes.PptFppt, fppt);
             if (fppt > _customPower)
                 _customPower = fppt;
-            Helpers.Logger.WriteLine($"AutoPower: fPPT = {fppt}W (max={maxTotal}W)");
+            Helpers.Logger.WriteLine($"AutoPower: fPPT = {fppt}W ({fpptBounds.Min}-{fpptBounds.Max}W)");
         }
 
         VerifyPptLimits(wmi, pl1, pl2, fppt, apuPlatCeiling > 0 ? apuPlatCeiling : -1);
@@ -590,7 +577,7 @@ public class ModeControl
 
         int maxGpuBoost = GetMaxGpuBoost();
 
-        // Restart nvidia-powerd once after the batch, not per attribute.
+        // Restart nvidia-powerd once after the batch, and only when a value actually changed.
         bool nvAttrWritten = false;
 
         int nvBoost = Helpers.AppConfig.GetMode("gpu_boost");
@@ -598,31 +585,25 @@ public class ModeControl
             nvBoost = maxGpuBoost;
         if (nvBoost > 0 && wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.NvDynamicBoost))
         {
-            wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvDynamicBoost, nvBoost);
-            nvAttrWritten = true;
+            nvAttrWritten |= wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvDynamicBoost, nvBoost);
             Helpers.Logger.WriteLine($"AutoGpuPower: GPU boost = {nvBoost}W (max={maxGpuBoost}W)");
         }
 
         int nvTemp = Helpers.AppConfig.GetMode("gpu_temp");
         if (nvTemp > 0 && wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.NvTempTarget))
-        {
-            wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvTempTarget, nvTemp);
-            nvAttrWritten = true;
-        }
+            nvAttrWritten |= wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvTempTarget, nvTemp);
 
         int nvBaseTgp = Helpers.AppConfig.GetMode("gpu_base_tgp");
         if (nvBaseTgp > 0 && wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.NvBaseTgp))
         {
-            wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvBaseTgp, nvBaseTgp);
-            nvAttrWritten = true;
+            nvAttrWritten |= wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvBaseTgp, nvBaseTgp);
             Helpers.Logger.WriteLine($"AutoGpuPower: nv_base_tgp = {nvBaseTgp}W");
         }
 
         int nvTgp = Helpers.AppConfig.GetMode("gpu_tgp");
         if (nvTgp > 0 && wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.NvTgp))
         {
-            wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvTgp, nvTgp);
-            nvAttrWritten = true;
+            nvAttrWritten |= wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvTgp, nvTgp);
             Helpers.Logger.WriteLine($"AutoGpuPower: nv_tgp = {nvTgp}W");
         }
 
@@ -682,21 +663,24 @@ public class ModeControl
         var range = wmi.GetAttributeRange(attr);
         if (range == null || range.Default <= 0)
             return false;
-        wmi.SetPptLimit(attr, range.Default);
-        return true;
+        return wmi.SetPptLimit(attr, range.Default);
     }
 
     /// <summary>
-    /// Re-apply (or reset, per the auto-apply flag) the current mode's GPU tuning.
-    /// Called when the dGPU is re-enabled (Eco -> Standard) so persistence survives
-    /// a GPU-mode toggle without a full performance-mode re-apply.
+    /// Re-apply the current mode after the dGPU is re-enabled (Eco -> Standard):
+    /// firmware on some models resets PPT on a GPU toggle. mode_reapply=0 falls
+    /// back to re-applying only GPU tuning.
     /// </summary>
     public void ReapplyGpuForCurrentMode()
     {
         try
         {
             App.RefreshGpuControlIfMissing();
-            AutoGpuPower(Modes.GetCurrent());
+            (App.Wmi as Platform.Linux.LinuxAsusWmi)?.ForgetPptWrites();
+            if (Helpers.AppConfig.IsModeReapply())
+                SetPerformanceMode(Modes.GetCurrent(), persist: false);
+            else
+                AutoGpuPower(Modes.GetCurrent());
         }
         catch (Exception ex)
         {
@@ -704,9 +688,8 @@ public class ModeControl
         }
     }
 
-    // CPU undervolt - vendor dispatch. AMD uses the Ryzen Curve Optimizer
-    // (RyzenSmu, CO steps); Intel uses the OC voltage-offset mailbox
-    // (IntelUndervolt, millivolts). Exactly one backend is available per machine.
+    // Last offset this app applied; auto mode resets only its own offset so a BIOS undervolt stays intact.
+    private static int _cpuUV, _igpuUV;
 
     /// <summary>Apply or reset CPU undervolt for the current mode (the "auto_uv" flag).</summary>
     public void AutoCpuUndervolt()
@@ -715,8 +698,8 @@ public class ModeControl
         {
             if (Helpers.AppConfig.IsMode("auto_uv"))
                 SetIntelUv();
-            else
-                App.IntelUv.Reset();
+            else if (_cpuUV != 0)
+                ResetIntelUv();
             return;
         }
         AutoRyzen();
@@ -735,9 +718,9 @@ public class ModeControl
     public void ResetCpuUndervolt()
     {
         if (App.IntelUv?.IsAvailable == true)
-            App.IntelUv.Reset();
+            ResetIntelUv();
         else
-            ResetRyzen();
+            ResetRyzen(force: true);
     }
 
     /// <summary>Apply the current mode's saved cpu_uv_mv offset via the Intel mailbox.</summary>
@@ -746,12 +729,21 @@ public class ModeControl
         int mv = Helpers.AppConfig.GetMode("cpu_uv_mv", 0);
         mv = Math.Clamp(mv, Platform.Linux.IntelUndervolt.MinOffsetMv, Platform.Linux.IntelUndervolt.MaxOffsetMv);
         if (App.IntelUv?.Apply(mv) == true)
+        {
+            _cpuUV = mv;
             Helpers.Logger.WriteLine($"Intel UV: cpu_uv_mv={mv} applied");
+        }
         else
             Helpers.Logger.WriteLine($"Intel UV: cpu_uv_mv={mv} apply FAILED (locked or unsupported)");
     }
 
-    // Ryzen Curve Optimizer undervolt (mirrors Windows ModeControl.AutoRyzen/SetRyzen/ResetRyzen/SetUV)
+    private static void ResetIntelUv()
+    {
+        if (App.IntelUv?.Reset() == true)
+            _cpuUV = 0;
+    }
+
+    // Ryzen Curve Optimizer undervolt
 
     /// <summary>Apply or reset CPU undervolt for the current mode, based on "auto_uv" flag.</summary>
     public void AutoRyzen()
@@ -775,26 +767,33 @@ public class ModeControl
             if (igpuUV != 0)
             {
                 if (App.Smu.SetIGpuCoAll(igpuUV))
+                {
+                    _igpuUV = igpuUV;
                     Helpers.Logger.WriteLine($"Ryzen iGPU UV: igpu_uv={igpuUV} applied");
+                }
                 else
                     Helpers.Logger.WriteLine($"Ryzen iGPU UV: igpu_uv={igpuUV} apply FAILED");
             }
         }
     }
 
-    /// <summary>Reset CPU undervolt to 0 (stock voltage).</summary>
-    public void ResetRyzen()
+    /// <summary>Reset CPU undervolt to 0 (stock voltage). Without force, resets only what this app applied.</summary>
+    public void ResetRyzen(bool force = false)
     {
-        SetUV(0);
-        if (App.Smu?.IsIGpuSupported == true)
-            App.Smu.SetIGpuCoAll(0);
+        if (force || _cpuUV != 0)
+            SetUV(0);
+        if (App.Smu?.IsIGpuSupported == true && (force || _igpuUV != 0) && App.Smu.SetIGpuCoAll(0))
+            _igpuUV = 0;
     }
 
     private static void SetUV(int cpuUV)
     {
         cpuUV = Math.Clamp(cpuUV, Platform.Linux.RyzenSmu.MinCPUUV, Platform.Linux.RyzenSmu.MaxCPUUV);
         if (App.Smu?.SetCoAll(cpuUV) == true)
+        {
+            _cpuUV = cpuUV;
             Helpers.Logger.WriteLine($"Ryzen UV: cpu_uv={cpuUV} applied");
+        }
         else
             Helpers.Logger.WriteLine($"Ryzen UV: cpu_uv={cpuUV} apply FAILED");
     }

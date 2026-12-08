@@ -360,32 +360,21 @@ public static class AppConfig
         return array;
     }
 
-    /// <summary>Default fan curves per mode (from original G-Helper).</summary>
+    /// <summary>
+    /// Zero-RPM default fan curves across Silent, Balanced, and Turbo modes:
+    ///   CPU: 0% below 80°C, smooth ramp 30% -> 100% from 80°C to 95°C
+    ///   GPU: 0% below 60°C, smooth ramp 25% -> 100% from 60°C to 84°C
+    /// </summary>
     public static byte[] GetDefaultCurve(int fanIndex)
     {
-        int mode = GetCurrentMode();
-
-        return mode switch
+        return fanIndex switch
         {
-            // Turbo (1)
-            1 => fanIndex switch
-            {
-                1 => StringToBytes("1E-3F-44-48-4C-50-54-62-16-1F-26-2D-39-47-55-5F"), // GPU
-                _ => StringToBytes("1E-3F-44-48-4C-50-54-62-11-1A-22-29-34-43-51-5A"), // CPU
-            },
-            // Silent (2)
-            2 => fanIndex switch
-            {
-                1 => StringToBytes("1E-31-3B-42-47-50-5A-64-00-00-04-11-1B-23-28-2D"),
-                _ => StringToBytes("1E-31-3B-42-47-50-5A-64-00-00-03-0C-14-1C-22-29"),
-            },
-            // Balanced (0) / default
-            _ => fanIndex switch
-            {
-                1 => StringToBytes("3A-3D-40-44-48-4D-51-62-0C-16-1D-1F-26-2D-34-4A"),
-                3 => StringToBytes("32-3C-46-50-5A-64-6E-78-1E-28-32-3C-46-48-48-48"), // XGM dock GPU
-                _ => StringToBytes("3A-3D-40-44-48-4D-51-62-08-11-16-1A-22-29-30-45"),
-            },
+            // GPU: [30, 45, 55, 59, 60, 68, 76, 84]°C -> [0, 0, 0, 0, 25, 45, 70, 100]%
+            1 => StringToBytes("1E-2D-37-3B-3C-44-4C-54-00-00-00-00-19-2D-46-64"),
+            // XGM dock GPU (firmware-capped at 72%)
+            3 => StringToBytes("32-3C-46-50-5A-64-6E-78-1E-28-32-3C-46-48-48-48"),
+            // CPU / Mid: [30, 50, 70, 79, 80, 85, 90, 95]°C -> [0, 0, 0, 0, 30, 50, 75, 100]%
+            _ => StringToBytes("1E-32-46-4F-50-55-5A-5F-00-00-00-00-1E-32-4B-64"),
         };
     }
 
@@ -555,9 +544,9 @@ public static class AppConfig
     public static bool IsEcoBootFixModel() =>
         ContainsModel("G635L") || ContainsModel("G615L") ||
         ContainsModel("G835L") || ContainsModel("G815L") ||
-        ContainsModel("FA506") || ContainsModel("FX517");
+        ContainsModel("FA506") || ContainsModel("FX517") || ContainsModel("FX608");
 
-    public static bool NoGpu() => Is("no_gpu") || ContainsModel("UX540") || ContainsModel("M560") || ContainsModel("GZ302") || IsOnlyAIMAX();
+    public static bool NoGpu() => Is("no_gpu") || ContainsModel("UX540") || ContainsModel("UX5606") || ContainsModel("M560") || ContainsModel("GZ302") || IsOnlyAIMAX();
     public static bool IsAMDiGPU() => ContainsModel("GV301RA") || ContainsModel("GV302XA") || ContainsModel("GZ302") || IsOnlyAIMAX() || IsAlly();
 
     public static bool IsForceSetGPUMode() => Is("gpu_mode_force_set") || (ContainsModel("503") && IsNotFalse("gpu_mode_force_set"));
@@ -573,13 +562,23 @@ public static class AppConfig
 
     // Performance mode
     public static bool IsAlwaysUltimate() => ContainsModel("FA507NUR") || ContainsModel("FA506NCR") || ContainsModel("FA507NVR");
-    public static bool IsModeReapplyRequired() => Is("mode_reapply") || ContainsModel("FA401");
-    public static bool IsResetRequired() => ContainsModel("GA403UI") || ContainsModel("GA403UU") || ContainsModel("GA403UV") || ContainsModel("FA507XV");
+    public static bool IsModeReapply() => IsNotFalse("mode_reapply");
+    public static bool IsModeReapplyRequired() => IsModeReapply();
+    public static bool IsResetRequired() => ContainsModel("GA403UI") || ContainsModel("GA403UU") || ContainsModel("GA403UV") ||
+        ContainsModel("FA507XI") || ContainsModel("FA507XU") || ContainsModel("FA507XV") ||
+        ContainsModel("FA707XI") || ContainsModel("FA707XU") || ContainsModel("FA707XV");
     public static bool IsPowerRequired() => ContainsModel("GU605M") || ContainsModel("FX507") || ContainsModel("FX517") || ContainsModel("FX707");
 
     public static bool IsReapplyTempRequired() => ContainsModel("GA402") || ContainsModel("GV601");
 
-    public static bool IsReapplyRyzen() => ContainsModel("G614F") || ContainsModel("G814F") || ContainsModel("G733P");
+    /// <summary>Reapply timer seconds, 0 = off. Defaults to 30 s on models whose firmware resets temp limits under load.</summary>
+    public static int GetReapplyTime() => Get("reapply_time", IsReapplyTempRequired() ? 30 : 0);
+
+    public static bool IsReapplyRyzen() => ContainsModel("G614F") || ContainsModel("G814F") || ContainsModel("G733P") ||
+        ContainsModel("FA607PI") || ContainsModel("FA607PV") || ContainsModel("FA608PM") || ContainsModel("FA608PP") ||
+        ContainsModel("FA808P") || ContainsModel("G614P") || ContainsModel("G713PI") || ContainsModel("G713PU") ||
+        ContainsModel("G713PV") || ContainsModel("G814P") || ContainsModel("GX650PI") || ContainsModel("GX650PV") ||
+        ContainsModel("GX650PY") || ContainsModel("GX650PZ") || ContainsModel("GR70");
 
     // FX506HC / FA808U: if dgpu_disable=1 is the live state at shutdown,
     // these BIOSes fail to re-enumerate the dGPU on next cold boot
@@ -593,7 +592,7 @@ public static class AppConfig
         ContainsModel("G531") || ContainsModel("G731") || ContainsModel("G532") || ContainsModel("G732") || ContainsModel("G533") || ContainsModel("G733");
 
     // Fan control
-    public static bool IsFanRequired() => ContainsModel("GA402X") || ContainsModel("GU604") || ContainsModel("G513") || ContainsModel("G713R") || ContainsModel("G713P") || ContainsModel("GU605") || ContainsModel("GA605") || ContainsModel("G634J") || ContainsModel("G834J") || ContainsModel("G614J") || ContainsModel("G814J") || ContainsModel("FX507V") || ContainsModel("FX507Z") || ContainsModel("FX608") || ContainsModel("FA608P") || ContainsModel("G614F") || ContainsModel("G614P") || ContainsModel("G614R") || ContainsModel("G733") || ContainsModel("H7606");
+    public static bool IsFanRequired() => ContainsModel("GA402X") || ContainsModel("GU604") || ContainsModel("G513") || ContainsModel("G713R") || ContainsModel("G713P") || ContainsModel("GU605") || ContainsModel("GA605") || ContainsModel("G634J") || ContainsModel("G834J") || ContainsModel("G614J") || ContainsModel("G814J") || ContainsModel("FX507V") || ContainsModel("FX507Z") || ContainsModel("FX608") || ContainsModel("FA608P") || ContainsModel("G614F") || ContainsModel("G614P") || ContainsModel("G814F") || ContainsModel("G814P") || ContainsModel("G614R") || ContainsModel("G733") || ContainsModel("H7606");
     public static bool IsClampFanDots() => IsNotFalse("fan_clamp");
 
     // RGB / AURA
@@ -729,7 +728,7 @@ public static class AppConfig
 
     // Form factor / misc
     public static bool HasTabletMode() => ContainsModel("X16") || ContainsModel("X13") || ContainsModel("Z13");
-    public static bool IsSleepBacklight() => ContainsModel("FA617") || ContainsModel("FX507") || ContainsModel("FA507");
+    public static bool IsSleepBacklight() => ContainsModel("FA617") || ContainsModel("FX507") || ContainsModel("FA507") || ContainsModel("FA401");
     public static bool NoWMI() => ContainsModel("GL704G") || ContainsModel("GM501G") || ContainsModel("GX501G");
 
     // UI / config-only

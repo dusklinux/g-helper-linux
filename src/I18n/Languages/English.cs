@@ -202,7 +202,7 @@ public static class English
         ["display"] = "Display",
         ["refresh_rate_format"] = "Refresh rate: {0}Hz",
         ["auto_screen_ac"] = "Auto: {0}Hz, overdrive on",
-        ["auto_screen_battery"] = "Auto: 60Hz, overdrive off",
+        ["auto_screen_battery"] = "Auto: {0}Hz, overdrive off",
         ["setup_required"] = "Setup Required",
         ["udev_not_installed"] = "udev rules not installed. Run install.sh for full functionality (battery limit, fan control, etc.)",
 
@@ -541,6 +541,9 @@ public static class English
         // FANS WINDOW
         ["fans_title"] = "Fans & Power",
         ["fan_curves"] = "Fan Curves",
+        ["manual_fan_control"] = "Manual fan control (experimental)",
+        ["manual_fan_hint"] = "Controls fan duty directly through the ASUS EC along your curves (enables true 0 RPM below threshold even in Turbo/Balanced). Active per mode together with Auto-apply in Fans & Power. Needs root via gpu-helper; returns fans to BIOS on stop or exit.",
+        ["manual_fan_unsupported"] = "Firmware on this model has no EC fan control interface",
         ["fan_drag_all"] = "Hold Shift to drag all points together",
         ["reset"] = "Reset",
         ["disable"] = "Disable",
@@ -567,6 +570,7 @@ public static class English
         // UNDERVOLTING
         ["undervolt_header"] = "Undervolting (Experimental)",
         ["undervolt_desc"] = "Curve Optimizer offset. More negative = lower voltage. Too-low values can cause instability or data corruption. Start small. Resets on reboot.",
+        ["undervolt_locked"] = "Undervolting is locked by the BIOS on this laptop.",
         ["undervolt_cpu"] = "CPU",
         ["undervolt_auto_apply"] = "Auto-apply on mode change",
 

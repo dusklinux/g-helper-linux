@@ -41,6 +41,11 @@
     -->
     <Compile Include="*.cs" />
 
+    <Compile Include="../../src/Fan/EcFanChannel.cs" />
+    <Compile Include="../../src/Fan/ManualFanMath.cs" />
+    <Compile Include="../../src/Fan/ManualFanPolicy.cs" />
+    <Compile Include="../../src/Mode/ModeSlot.cs" />
+    <Compile Include="../../src/Mode/PowerLimitBounds.cs" />
     <Compile Include="../../src/Gpu/GPUModeControl.cs" />
     <Compile Include="../../src/Gpu/NVidia/GpuQueryGate.cs" />
     <Compile Include="../../src/Gpu/NVidia/NvidiaProcessScanner.cs" />

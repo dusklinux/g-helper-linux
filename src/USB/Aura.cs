@@ -674,27 +674,32 @@ public static class Aura
     }
 
     /// <summary>
+    /// Configured keyboard brightness for the current AC/battery power state,
+    /// or -1 if never configured.
+    /// </summary>
+    public static int ConfiguredBrightness()
+    {
+        bool onAc = App.Power?.IsOnAcPower() ?? true;
+        if (onAc)
+        {
+            int ac = AppConfig.Get("keyboard_brightness_ac", -1);
+            if (ac >= 0)
+                return ac;
+        }
+        return AppConfig.Get("keyboard_brightness", -1);
+    }
+
+    /// <summary>
     /// Read the configured brightness for the current AC/battery state and apply it.
     /// Used on AC/DC transitions and at startup.
     /// </summary>
     public static void ApplyConfiguredBrightness(string log = "Configured")
     {
-        bool onAc = App.Power?.IsOnAcPower() ?? true;
-        int level;
-        if (onAc)
-        {
-            // Migrate older configs that only have keyboard_brightness
-            level = AppConfig.Get("keyboard_brightness_ac", -1);
-            if (level < 0)
-                level = AppConfig.Get("keyboard_brightness", -1);
-        }
-        else
-        {
-            level = AppConfig.Get("keyboard_brightness", -1);
-        }
+        int level = ConfiguredBrightness();
         if (level < 0) // never configured - leave hardware as-is
             return;
-        ApplyBrightness(Math.Clamp(level, 0, 3), log);
+        int max = App.Wmi?.KbdMaxBrightness ?? 3;
+        ApplyBrightness(Math.Clamp(level, 0, max), log);
     }
 
     /// <summary>
@@ -849,8 +854,8 @@ public static class Aura
             var wmi = App.Wmi as GHelper.Linux.Platform.Linux.LinuxAsusWmi;
             if (wmi != null && wmi.HasKeyboardRgbMode())
             {
-                wmi.SetKeyboardRgbState(flags.BootKeyb, flags.AwakeKeyb, flags.SleepKeyb);
-                Logger.WriteLine($"TUF kbd_rgb_state: boot={flags.BootKeyb} awake={flags.AwakeKeyb} sleep={flags.SleepKeyb}");
+                wmi.SetKeyboardRgbState(flags.BootKeyb, flags.AwakeKeyb, flags.SleepKeyb, flags.ShutdownKeyb);
+                Logger.WriteLine($"TUF kbd_rgb_state: boot={flags.BootKeyb} awake={flags.AwakeKeyb} sleep={flags.SleepKeyb} shutdown={flags.ShutdownKeyb}");
                 return;
             }
         }

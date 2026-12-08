@@ -27,7 +27,7 @@ public class FanCurveChart : Control
 
     public static readonly StyledProperty<IBrush> LineColorProperty =
         AvaloniaProperty.Register<FanCurveChart, IBrush>(nameof(LineColor),
-            new SolidColorBrush(Color.Parse("#3AAEEF")));
+            Brushes.Transparent);
 
     public static readonly StyledProperty<string> FanLabelProperty =
         AvaloniaProperty.Register<FanCurveChart, string>(nameof(FanLabel), "CPU");
@@ -78,14 +78,24 @@ public class FanCurveChart : Control
     // State
 
     private int _dragIndex = -1;
+    private Action? _themeChangedHandler;
 
-    // Colors matching G-Helper
-    private static readonly IBrush BackgroundBrush = new SolidColorBrush(Color.Parse("#232323"));
-    private static readonly IBrush GridBrush = new SolidColorBrush(Color.Parse("#464646"));
-    private static readonly IBrush AxisBrush = new SolidColorBrush(Color.Parse("#666666"));
-    private static readonly IBrush LabelBrush = new SolidColorBrush(Color.Parse("#A0A0A0"));
-    private static readonly Pen GridPen = new(GridBrush, 1);
-    private static readonly Pen AxisPen = new(AxisBrush, 1);
+    // Dynamic Matugen brushes (zero hardcoded hex colors)
+    private static IBrush BackgroundBrush => Helpers.MatugenTheme.GetPanelBackgroundBrush();
+    private static IBrush LabelBrush => Helpers.MatugenTheme.GetTextDimBrush();
+    private static IBrush HighlightBrush => Helpers.MatugenTheme.GetTextForegroundBrush();
+
+    private static IBrush WithAlpha(IBrush brush, byte alpha)
+    {
+        if (brush is ISolidColorBrush scb)
+            return new SolidColorBrush(Color.FromArgb(alpha, scb.Color.R, scb.Color.G, scb.Color.B));
+        return brush;
+    }
+
+    private IBrush ResolveLineBrush() =>
+        LineColor is ISolidColorBrush { Color.A: 0 }
+            ? Helpers.MatugenTheme.GetAccentBrush()
+            : LineColor;
 
     public event EventHandler<byte[]>? CurveChanged;
 
@@ -94,10 +104,29 @@ public class FanCurveChart : Control
         ClipToBounds = true;
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _themeChangedHandler = () => Avalonia.Threading.Dispatcher.UIThread.Post(InvalidateVisual);
+        Helpers.MatugenTheme.ThemeChanged += _themeChangedHandler;
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        if (_themeChangedHandler != null)
+        {
+            Helpers.MatugenTheme.ThemeChanged -= _themeChangedHandler;
+            _themeChangedHandler = null;
+        }
+    }
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == CurveDataProperty || change.Property == DisabledProperty)
+        if (change.Property == CurveDataProperty
+            || change.Property == DisabledProperty
+            || change.Property == LineColorProperty)
             InvalidateVisual();
     }
 
@@ -132,17 +161,17 @@ public class FanCurveChart : Control
             13, LabelBrush);
         context.DrawText(labelText, new Point(chartArea.Left + 5, 12));
 
-        // Disabled overlay - drawn when firmware is controlling fans (pwm_enable != 1)
+        // Disabled overlay - drawn when firmware is controlling fans
         if (Disabled)
         {
-            var overlayBrush = new SolidColorBrush(Color.Parse("#CC1C1C1C")); // 80% opaque dark
+            var overlayBrush = WithAlpha(Helpers.MatugenTheme.GetWindowBackgroundBrush(), 204);
             context.FillRectangle(overlayBrush, bounds);
 
             var overlayText = new FormattedText(Labels.Get("firmware_control"),
                 System.Globalization.CultureInfo.InvariantCulture,
                 FlowDirection.LeftToRight,
                 new Typeface("Segoe UI, Ubuntu, sans-serif", FontStyle.Normal, FontWeight.SemiBold),
-                16, new SolidColorBrush(Color.Parse("#888888")));
+                16, LabelBrush);
             context.DrawText(overlayText,
                 new Point((bounds.Width - overlayText.Width) / 2,
                           (bounds.Height - overlayText.Height) / 2));
@@ -151,28 +180,32 @@ public class FanCurveChart : Control
 
     private void DrawGrid(DrawingContext context, Rect area)
     {
+        var gridPen = new Pen(WithAlpha(LabelBrush, 64), 1);
+        var axisPen = new Pen(WithAlpha(LabelBrush, 140), 1);
+
         // Vertical lines (temperature every 10°C)
         for (int t = TempMin; t <= TempMax; t += 10)
         {
             double x = MapTempToX(t, area);
-            context.DrawLine(GridPen, new Point(x, area.Top), new Point(x, area.Bottom));
+            context.DrawLine(gridPen, new Point(x, area.Top), new Point(x, area.Bottom));
         }
 
         // Horizontal lines (fan speed every 20%)
         for (int f = FanMin; f <= FanMax; f += 20)
         {
             double y = MapFanToY(f, area);
-            context.DrawLine(GridPen, new Point(area.Left, y), new Point(area.Right, y));
+            context.DrawLine(gridPen, new Point(area.Left, y), new Point(area.Right, y));
         }
 
         // Axis border
-        context.DrawLine(AxisPen, new Point(area.Left, area.Top), new Point(area.Left, area.Bottom));
-        context.DrawLine(AxisPen, new Point(area.Left, area.Bottom), new Point(area.Right, area.Bottom));
+        context.DrawLine(axisPen, new Point(area.Left, area.Top), new Point(area.Left, area.Bottom));
+        context.DrawLine(axisPen, new Point(area.Left, area.Bottom), new Point(area.Right, area.Bottom));
     }
 
     private void DrawAxisLabels(DrawingContext context, Rect area)
     {
         var typeface = new Typeface("Segoe UI, Ubuntu, sans-serif");
+        var labelBrush = LabelBrush;
 
         // X axis: Temperature labels
         for (int t = TempMin; t <= TempMax; t += 20)
@@ -180,7 +213,7 @@ public class FanCurveChart : Control
             double x = MapTempToX(t, area);
             var text = new FormattedText($"{t}°",
                 System.Globalization.CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 10, LabelBrush);
+                FlowDirection.LeftToRight, typeface, 10, labelBrush);
             context.DrawText(text, new Point(x - text.Width / 2, area.Bottom + 4));
         }
 
@@ -190,7 +223,7 @@ public class FanCurveChart : Control
             double y = MapFanToY(f, area);
             var text = new FormattedText($"{f}%",
                 System.Globalization.CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 10, LabelBrush);
+                FlowDirection.LeftToRight, typeface, 10, labelBrush);
             context.DrawText(text, new Point(area.Left - text.Width - 4, y - text.Height / 2));
         }
     }
@@ -198,7 +231,7 @@ public class FanCurveChart : Control
     private void DrawCurve(DrawingContext context, Rect area)
     {
         var data = CurveData!;
-        var pen = new Pen(LineColor, 2);
+        var pen = new Pen(ResolveLineBrush(), 2);
 
         for (int i = 0; i < PointCount - 1; i++)
         {
@@ -213,8 +246,8 @@ public class FanCurveChart : Control
     private void DrawPoints(DrawingContext context, Rect area)
     {
         var data = CurveData!;
-        var pointBrush = LineColor;
-        var highlightBrush = new SolidColorBrush(Color.Parse("#FFFFFF"));
+        var pointBrush = ResolveLineBrush();
+        var highlightBrush = HighlightBrush;
 
         for (int i = 0; i < PointCount; i++)
         {
@@ -294,13 +327,13 @@ public class FanCurveChart : Control
         }
         else
         {
-            // Keep the curve monotonic non-decreasing.
+            // Keep the curve monotonic non-decreasing (safe even if loaded neighbors are out of order).
             int lo = FanMin, hi = FanMax;
             if (_dragIndex > 0)
                 lo = data[8 + _dragIndex - 1];
             if (_dragIndex < PointCount - 1)
                 hi = data[8 + _dragIndex + 1];
-            fan = Math.Clamp(fan, lo, hi);
+            fan = Math.Clamp(fan, Math.Min(lo, hi), Math.Max(lo, hi));
             data[8 + _dragIndex] = (byte)fan;
         }
 

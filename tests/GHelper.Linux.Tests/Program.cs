@@ -25,6 +25,9 @@ public static class Program
         try
         {
             Scenarios.RunAll();
+            ManualFanTests.RunAll();
+            ModeSlotTests.RunAll();
+            PowerLimitBoundsTests.RunAll();
         }
         finally
         {

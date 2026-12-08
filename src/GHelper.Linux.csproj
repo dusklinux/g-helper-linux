@@ -30,7 +30,7 @@
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
     <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
-    <IlcInstructionSet>native</IlcInstructionSet>
+    <IlcInstructionSet>x86-64-v3</IlcInstructionSet>
 
     <!-- App metadata -->
     <AssemblyName>ghelper</AssemblyName>

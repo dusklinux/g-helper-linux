@@ -23,6 +23,7 @@ public sealed class AudioHelper : IDisposable
     private Process? _proc;
     private CancellationTokenSource? _readerCts;
     private Task? _readerTask;
+    private volatile string? _lastErrLine;
     private readonly Queue<DateTime> _recentCrashes = new();
     private const int CrashBudget = 3;
     private static readonly TimeSpan CrashWindow = TimeSpan.FromSeconds(60);
@@ -57,6 +58,7 @@ public sealed class AudioHelper : IDisposable
 
             try
             {
+                _lastErrLine = null;
                 var psi = new ProcessStartInfo
                 {
                     FileName = path,
@@ -96,12 +98,24 @@ public sealed class AudioHelper : IDisposable
 
     private void OnProcExited(object? sender, EventArgs e)
     {
+        int exitCode = -1;
+        try
+        {
+            if (sender is Process p)
+                exitCode = p.ExitCode;
+        }
+        catch { }
+
+        string? lastErr = _lastErrLine;
+        string detail = string.IsNullOrEmpty(lastErr) ? "" : $", stderr: {lastErr}";
+        Logger.WriteLine($"AudioHelper: ghelper-audio exited (code={exitCode}{detail})");
+
         _recentCrashes.Enqueue(DateTime.UtcNow);
         while (_recentCrashes.Count > 0 &&
                DateTime.UtcNow - _recentCrashes.Peek() > CrashWindow)
             _recentCrashes.Dequeue();
         if (_recentCrashes.Count >= CrashBudget)
-            ErrorReported?.Invoke($"ghelper-audio crashed {_recentCrashes.Count} times in {CrashWindow.TotalSeconds:F0}s; staying disabled");
+            ErrorReported?.Invoke($"ghelper-audio crashed {_recentCrashes.Count} times in {CrashWindow.TotalSeconds:F0}s (code={exitCode}{detail}); staying disabled");
     }
 
     public void Stop()
@@ -528,6 +542,8 @@ public sealed class AudioHelper : IDisposable
             string? line;
             while ((line = proc.StandardError.ReadLine()) != null)
             {
+                if (!string.IsNullOrWhiteSpace(line))
+                    _lastErrLine = line.Trim();
                 if (line.Contains("error", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("err=", StringComparison.OrdinalIgnoreCase))
                     ErrorReported?.Invoke(line);

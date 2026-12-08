@@ -36,8 +36,6 @@ class Program
             e.SetObserved();
         };
 
-        NativeLibExtractor.ExtractAndLoad();
-
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))
             && !string.Equals(Environment.GetEnvironmentVariable("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase))
         {
@@ -46,6 +44,18 @@ class Program
             Environment.Exit(1);
             return;
         }
+
+        // Acquire the single-instance lock BEFORE extracting native libs/helpers so a
+        // second launch never overwrites or stops the running ghelper-audio helper.
+        if (!App.TryAcquireSingleInstanceLock())
+        {
+            Console.Error.WriteLine("g-helper: another instance is already running - exiting");
+            CommandIpc.TrySend("show");
+            Environment.Exit(0);
+            return;
+        }
+
+        NativeLibExtractor.ExtractAndLoad();
 
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }

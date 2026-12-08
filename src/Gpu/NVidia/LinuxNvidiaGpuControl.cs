@@ -30,11 +30,11 @@ public class LinuxNvidiaGpuControl : IGpuControl
     public LinuxNvidiaGpuControl()
     {
         _hwmonDir = SysfsHelper.FindHwmonByName("nvidia");
-        _available = CheckAvailability();
+        _gpuName = QueryGpuName();
+        _available = !string.IsNullOrEmpty(_gpuName);
 
         if (_available)
         {
-            _gpuName = QueryGpuName();
             Helpers.Logger.WriteLine($"NVIDIA GPU found: {_gpuName ?? "unknown"}");
         }
         else
@@ -47,8 +47,13 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     public string? GetGpuName() => _gpuName;
 
+    // One nvml-temp spawn per second, shared by every temperature reader.
+    private const int NvmlTempCacheMs = 1000;
+    private static long _nvmlTempAt = -NvmlTempCacheMs;
+    private static int _nvmlTemp = -1;
+
     /// <summary>
-    /// Fast GPU temp read via gpu-helper nvml-temp (~5ms, no nvidia-smi fork).
+    /// Fast GPU temp read via gpu-helper nvml-temp (~5ms, cached 1s, no nvidia-smi fork).
     /// Returns the temperature in Celsius or -1 on failure.
     /// Usable as a static fallback from both ASUS and Lenovo WMI backends.
     /// </summary>
@@ -64,6 +69,17 @@ public class LinuxNvidiaGpuControl : IGpuControl
             return -1;
         if (!NvidiaProcessScanner.EnsureHelper())
             return -1;
+        long now = Environment.TickCount64;
+        if (now - _nvmlTempAt >= NvmlTempCacheMs)
+        {
+            _nvmlTempAt = now;
+            _nvmlTemp = ReadNvmlTemp();
+        }
+        return _nvmlTemp;
+    }
+
+    private static int ReadNvmlTemp()
+    {
         try
         {
             // Periodic poll: never escalate interactively (issue #146).
@@ -102,13 +118,41 @@ public class LinuxNvidiaGpuControl : IGpuControl
         return null;
     }
 
+    // One nvidia-smi spawn per monitor tick, shared by load, power and VRAM.
+    private const int SmiStatsCacheMs = 500;
+    private long _smiStatsAt = -SmiStatsCacheMs;
+    private string[] _smiStats = [];
+
+    /// <summary>utilization.gpu, power.draw, memory.used, memory.total; empty when nvidia-smi fails.</summary>
+    private string[] SmiStats()
+    {
+        long now = Environment.TickCount64;
+        if (now - _smiStatsAt >= SmiStatsCacheMs)
+        {
+            _smiStatsAt = now;
+            _smiStats = RunNvidiaSmi("--query-gpu=utilization.gpu,power.draw,memory.used,memory.total",
+                "--format=csv,noheader,nounits")?.Split(',', StringSplitOptions.TrimEntries) ?? [];
+        }
+        return _smiStats;
+    }
+
     // Utilization
 
     public int? GetGpuUse()
     {
-        var output = RunNvidiaSmi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits");
-        if (output != null && int.TryParse(output.Trim(), out int usage))
+        var p = SmiStats();
+        if (p.Length == 4 && int.TryParse(p[0], out int usage))
             return usage;
+
+        return null;
+    }
+
+    public int? GetVramUse()
+    {
+        var p = SmiStats();
+        if (p.Length == 4 && int.TryParse(p[2], out int used)
+            && int.TryParse(p[3], out int total) && total > 0)
+            return (int)Math.Round(used * 100.0 / total);
 
         return null;
     }
@@ -137,8 +181,8 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     public int? GetCurrentPower()
     {
-        var output = RunNvidiaSmi("--query-gpu=power.draw", "--format=csv,noheader,nounits");
-        if (output != null && double.TryParse(output.Trim(), CultureInfo.InvariantCulture, out double watts))
+        var p = SmiStats();
+        if (p.Length == 4 && double.TryParse(p[1], CultureInfo.InvariantCulture, out double watts))
             return (int)Math.Round(watts);
 
         return null;
@@ -483,7 +527,7 @@ public class LinuxNvidiaGpuControl : IGpuControl
         return null;
     }
 
-    public bool IsClockOffsetSupported() => QueryNvmlInfo()?.CoreRange != null;
+    public bool IsClockOffsetSupported() => QueryNvmlInfo()?.CoreRange is { } r && r.max > r.min;
 
     /// <summary>What this card supports, derived from the cached nvml-info probe.</summary>
     public GpuCapabilities GetCapabilities()
@@ -698,13 +742,6 @@ public class LinuxNvidiaGpuControl : IGpuControl
     }
 
     // Private helpers
-
-    private bool CheckAvailability()
-    {
-        // Check if nvidia-smi exists and returns successfully
-        var output = RunNvidiaSmi("--query-gpu=name", "--format=csv,noheader");
-        return output != null && output.Trim().Length > 0;
-    }
 
     private string? QueryGpuName()
     {

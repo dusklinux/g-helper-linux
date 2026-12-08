@@ -23,6 +23,7 @@ public partial class FansWindow : Window
     private bool _updatingGpu;
     private bool _suppressModeCombo;
     private int _activeTab;
+    private Action? _themeChangedHandler;
 
     public FansWindow()
     {
@@ -30,6 +31,13 @@ public partial class FansWindow : Window
 
         Labels.LanguageChanged += ApplyLabels;
         ApplyLabels();
+
+        _themeChangedHandler = () => Dispatcher.UIThread.Post(() =>
+        {
+            UpdateDisabledState();
+            RefreshBoostButton();
+        });
+        Helpers.MatugenTheme.ThemeChanged += _themeChangedHandler;
 
         // Wire up curve change events
         chartCPU.CurveChanged += (_, curve) => OnCurveChanged(0, curve);
@@ -68,6 +76,8 @@ public partial class FansWindow : Window
             RefreshFansDgpuProcessCount();
             ToggleNavigation(_activeTab);
             InitHysteresis();
+            labelManualFanStatus.IsVisible = Fan.ManualFanService.Enabled;
+            Fan.ManualFanService.StatusChanged += OnManualFanStatus;
             _sensorTimer.Start();
         };
 
@@ -79,9 +89,25 @@ public partial class FansWindow : Window
         Closing += (_, _) =>
         {
             _sensorTimer.Stop();
+            Fan.ManualFanService.StatusChanged -= OnManualFanStatus;
+            if (_themeChangedHandler != null)
+            {
+                Helpers.MatugenTheme.ThemeChanged -= _themeChangedHandler;
+                _themeChangedHandler = null;
+            }
             if (App.Mode != null)
                 App.Mode.ModeApplied -= OnModeApplied;
         };
+    }
+
+    private void OnManualFanStatus(string text)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            labelManualFanStatus.IsVisible = Fan.ManualFanService.Enabled;
+            labelManualFanStatus.Text = text;
+            UpdateDisabledState();
+        });
     }
 
     /// <summary>Hide the fan-curve editor on hardware without a writable fan
@@ -699,6 +725,7 @@ public partial class FansWindow : Window
                 wmi.SetPptLimit(t.Attr, v);
                 Helpers.AppConfig.SetMode(t.ConfigKey, v);
             }
+            Fan.ManualFanService.Nudge();
         });
     }
 
@@ -894,6 +921,7 @@ public partial class FansWindow : Window
         Avalonia.Controls.ToolTip.SetTip(chartXGM, dragHint);
         headerUndervolt.Text = Labels.Get("undervolt_header");
         labelUndervoltDesc.Text = Labels.Get("undervolt_desc");
+        labelUndervoltLocked.Text = Labels.Get("undervolt_locked");
         labelUndervoltCpu.Text = Labels.Get("undervolt_cpu");
         buttonApplyUV.Content = Labels.Get("apply");
         buttonResetUV.Content = Labels.Get("reset");
@@ -974,47 +1002,41 @@ public partial class FansWindow : Window
 
     // Fan Curves
 
+    private static byte[] LoadCurveForDisplay(Platform.IHardwareControl wmi, int fanIndex, bool manualMode)
+    {
+        // When direct EC manual fan control is enabled, the saved/default curve
+        // is authoritative (hwmon6 still reports the BIOS 57..77°C curve).
+        if (manualMode)
+        {
+            byte[] cfg = Helpers.AppConfig.GetFanConfig(fanIndex);
+            return IsValidCurve(cfg) ? cfg : Helpers.AppConfig.GetDefaultCurve(fanIndex);
+        }
+
+        byte[]? hw = wmi.GetFanCurve(fanIndex);
+        if (IsValidCurve(hw))
+            return hw!;
+        byte[] saved = Helpers.AppConfig.GetFanConfig(fanIndex);
+        return IsValidCurve(saved) ? saved : Helpers.AppConfig.GetDefaultCurve(fanIndex);
+    }
+
     private void LoadFanCurves()
     {
         var wmi = App.Wmi;
         if (wmi == null)
             return;
 
-        // Try reading current curves from hardware
-        byte[]? cpuCurve = wmi.GetFanCurve(0);
-        byte[]? gpuCurve = wmi.GetFanCurve(1);
+        bool manualMode = Fan.ManualFanService.Enabled;
 
-        // Fall back to config or defaults if hardware returned no usable data
-        if (!IsValidCurve(cpuCurve))
-        {
-            cpuCurve = Helpers.AppConfig.GetFanConfig(0);
-            if (!IsValidCurve(cpuCurve))
-                cpuCurve = Helpers.AppConfig.GetDefaultCurve(0);
-        }
-
-        if (!IsValidCurve(gpuCurve))
-        {
-            gpuCurve = Helpers.AppConfig.GetFanConfig(1);
-            if (!IsValidCurve(gpuCurve))
-                gpuCurve = Helpers.AppConfig.GetDefaultCurve(1);
-        }
-
-        chartCPU.CurveData = cpuCurve;
-        chartGPU.CurveData = gpuCurve;
+        chartCPU.CurveData = LoadCurveForDisplay(wmi, 0, manualMode);
+        chartGPU.CurveData = LoadCurveForDisplay(wmi, 1, manualMode);
 
         // Mid fan detection - show chart if curve is valid or RPM is readable
-        // (matches Windows G-Helper's InitFans logic)
-        byte[]? midCurve = wmi.GetFanCurve(2);
-        bool hasMidFan = IsValidCurve(midCurve) || wmi.GetFanRpm(2) > 0;
+        byte[]? hwMidCurve = wmi.GetFanCurve(2);
+        bool hasMidFan = IsValidCurve(hwMidCurve) || wmi.GetFanRpm(2) > 0;
 
         if (hasMidFan)
         {
-            if (!IsValidCurve(midCurve))
-            {
-                midCurve = Helpers.AppConfig.GetFanConfig(2);
-                if (!IsValidCurve(midCurve))
-                    midCurve = Helpers.AppConfig.GetDefaultCurve(2);
-            }
+            byte[] midCurve = LoadCurveForDisplay(wmi, 2, manualMode);
 
             chartMid.CurveData = midCurve;
             chartMid.IsVisible = true;
@@ -1092,33 +1114,32 @@ public partial class FansWindow : Window
             }
             else
             {
-                App.Wmi?.SetFanCurve(fanIndex, curve);
+                Fan.FanCurves.Apply(fanIndex, curve);
             }
         }
     }
 
     private void ButtonApplyFans_Click(object? sender, RoutedEventArgs e)
     {
-        var wmi = App.Wmi;
-        if (wmi == null)
+        if (App.Wmi == null)
             return;
 
         if (chartCPU.CurveData is { Length: 16 })
         {
-            wmi.SetFanCurve(0, chartCPU.CurveData);
             Helpers.AppConfig.SetFanConfig(0, chartCPU.CurveData);
+            Fan.FanCurves.Apply(0, chartCPU.CurveData);
         }
 
         if (chartGPU.CurveData is { Length: 16 })
         {
-            wmi.SetFanCurve(1, chartGPU.CurveData);
             Helpers.AppConfig.SetFanConfig(1, chartGPU.CurveData);
+            Fan.FanCurves.Apply(1, chartGPU.CurveData);
         }
 
         if (chartMid.IsVisible && chartMid.CurveData is { Length: 16 })
         {
-            wmi.SetFanCurve(2, chartMid.CurveData);
             Helpers.AppConfig.SetFanConfig(2, chartMid.CurveData);
+            Fan.FanCurves.Apply(2, chartMid.CurveData);
         }
 
         if (chartXGM.IsVisible && chartXGM.CurveData is { Length: 16 })
@@ -1136,28 +1157,46 @@ public partial class FansWindow : Window
             Helpers.AppConfig.SetFanConfig(3, chartXGM.CurveData);
         }
 
-        UpdateDisabledState();
+        // Restarts the EC follower after Disable, or nudges it if already running.
+        Task.Run(() =>
+        {
+            Fan.ManualFanService.Sync();
+            Fan.ManualFanService.Nudge();
+        }).ContinueWith(_ => Dispatcher.UIThread.Post(UpdateDisabledState));
         Helpers.Logger.WriteLine("Fan curves applied");
     }
 
     private void ButtonReset_Click(object? sender, RoutedEventArgs e)
     {
         var wmi = App.Wmi;
+        bool manualMode = Fan.ManualFanService.Enabled;
 
-        // Phase 1: Reset ALL fans to factory defaults (pwm_enable=3).
-        // Must do all resets before any re-apply because the kernel quirk
-        // causes pwm_enable=3 on one fan to reset ALL fans.
-        byte[]? cpuCurve = wmi?.ResetFanCurveToDefaults(0);
-        byte[]? gpuCurve = wmi?.ResetFanCurveToDefaults(1);
-        byte[]? midCurve = chartMid.IsVisible ? wmi?.ResetFanCurveToDefaults(2) : null;
+        byte[]? cpuCurve;
+        byte[]? gpuCurve;
+        byte[]? midCurve = null;
 
-        // Fall back to hardcoded defaults if kernel reset unsupported
-        if (!IsValidCurve(cpuCurve))
+        if (manualMode)
+        {
+            // Restore zero-RPM default curves without touching hwmon6 (pwm_enable=3).
             cpuCurve = Helpers.AppConfig.GetDefaultCurve(0);
-        if (!IsValidCurve(gpuCurve))
             gpuCurve = Helpers.AppConfig.GetDefaultCurve(1);
-        if (chartMid.IsVisible && !IsValidCurve(midCurve))
-            midCurve = Helpers.AppConfig.GetDefaultCurve(2);
+            if (chartMid.IsVisible)
+                midCurve = Helpers.AppConfig.GetDefaultCurve(2);
+        }
+        else
+        {
+            // Phase 1: Reset ALL fans to factory defaults (pwm_enable=3).
+            cpuCurve = wmi?.ResetFanCurveToDefaults(0);
+            gpuCurve = wmi?.ResetFanCurveToDefaults(1);
+            midCurve = chartMid.IsVisible ? wmi?.ResetFanCurveToDefaults(2) : null;
+
+            if (!IsValidCurve(cpuCurve))
+                cpuCurve = Helpers.AppConfig.GetDefaultCurve(0);
+            if (!IsValidCurve(gpuCurve))
+                gpuCurve = Helpers.AppConfig.GetDefaultCurve(1);
+            if (chartMid.IsVisible && !IsValidCurve(midCurve))
+                midCurve = Helpers.AppConfig.GetDefaultCurve(2);
+        }
 
         // Phase 2: Update UI and save config
         chartCPU.CurveData = cpuCurve;
@@ -1182,40 +1221,44 @@ public partial class FansWindow : Window
             Helpers.AppConfig.SetFanConfig(3, xgmCurve);
         }
 
-        // Phase 3: Re-apply ALL curves as active custom curves (pwm_enable=1).
-        // Done after all resets so no subsequent pwm_enable=3 undoes them.
-        if (cpuCurve is { Length: 16 })
-            wmi?.SetFanCurve(0, cpuCurve);
-        if (gpuCurve is { Length: 16 })
-            wmi?.SetFanCurve(1, gpuCurve);
-        if (chartMid.IsVisible && midCurve is { Length: 16 })
-            wmi?.SetFanCurve(2, midCurve);
+        // Phase 3: Re-apply curves
+        if (manualMode)
+        {
+            Fan.ManualFanService.Nudge();
+        }
+        else
+        {
+            if (cpuCurve is { Length: 16 })
+                Fan.FanCurves.Apply(0, cpuCurve);
+            if (gpuCurve is { Length: 16 })
+                Fan.FanCurves.Apply(1, gpuCurve);
+            if (chartMid.IsVisible && midCurve is { Length: 16 })
+                Fan.FanCurves.Apply(2, midCurve);
+        }
 
         UpdateDisabledState();
-        Helpers.Logger.WriteLine("Fan curves reset to firmware defaults and re-applied");
+        Helpers.Logger.WriteLine(manualMode
+            ? "Fan curves reset to zero-RPM defaults"
+            : "Fan curves reset to firmware defaults and re-applied");
     }
 
     private void ButtonDisable_Click(object? sender, RoutedEventArgs e)
     {
-        var wmi = App.Wmi;
-        if (wmi == null)
+        if (App.Wmi == null)
             return;
 
-        wmi.DisableFanCurve(0);
-        wmi.DisableFanCurve(1);
-        if (chartMid.IsVisible)
-            wmi.DisableFanCurve(2);
-        UpdateDisabledState();
+        int fans = chartMid.IsVisible ? 3 : 2;
+        Task.Run(() => Fan.FanCurves.Disable(fans))
+            .ContinueWith(_ => Dispatcher.UIThread.Post(UpdateDisabledState));
 
         Helpers.Logger.WriteLine("Custom fan curves disabled, using firmware defaults");
     }
 
     private void UpdateDisabledState()
     {
-        var wmi = App.Wmi;
-        bool cpuEnabled = wmi?.IsFanCurveEnabled(0) ?? false;
-        bool gpuEnabled = wmi?.IsFanCurveEnabled(1) ?? false;
-        bool midEnabled = !chartMid.IsVisible || (wmi?.IsFanCurveEnabled(2) ?? false);
+        bool cpuEnabled = Fan.FanCurves.IsActive(0);
+        bool gpuEnabled = Fan.FanCurves.IsActive(1);
+        bool midEnabled = !chartMid.IsVisible || Fan.FanCurves.IsActive(2);
         bool anyDisabled = !cpuEnabled || !gpuEnabled || !midEnabled;
 
         chartCPU.Disabled = !cpuEnabled;
@@ -1224,14 +1267,18 @@ public partial class FansWindow : Window
             chartMid.Disabled = !midEnabled;
 
         // Toggle button visual - accent border when disabled (active state)
-        buttonDisable.BorderBrush = anyDisabled ? Helpers.MatugenTheme.GetAccentBrush() : TransparentBrush;
+        buttonDisable.BorderBrush = anyDisabled ? AccentBrush : TransparentBrush;
         buttonDisable.BorderThickness = new Avalonia.Thickness(2);
     }
 
     private void CheckApplyFans_Changed(object? sender, RoutedEventArgs e)
     {
         bool enabled = checkApplyFans.IsChecked ?? false;
+        if (enabled == Helpers.AppConfig.IsMode("auto_apply_fans"))
+            return;
         Helpers.AppConfig.SetMode("auto_apply_fans", enabled ? 1 : 0);
+        Task.Run(() => Fan.ManualFanService.Sync(interactive: true))
+            .ContinueWith(_ => Dispatcher.UIThread.Post(UpdateDisabledState));
     }
 
     private void CheckApplyPower_Changed(object? sender, RoutedEventArgs e)
@@ -1259,25 +1306,27 @@ public partial class FansWindow : Window
         _updatingPLSliders = true;
 
         int maxTotal = Mode.ModeControl.GetMaxTotal();
+        int minTotal = Mode.ModeControl.MinTotal;
 
-        // Seed sliders from saved config first. The hardware readback is only
-        // a fallback because legacy ppt_* sysfs attributes read back a bogus
-        // minimum (5) on some models (e.g. FX517ZR). Seeding sliders from that
-        // value ends up persisting a 5W limit that cripples the machine.
-        int pl1 = SanitizedLimit("limit_slow", maxTotal);
+        var pl1Bounds = Mode.PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptPl1Spl, minTotal, maxTotal);
+        var pl2Bounds = Mode.PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptPl2Sppt, minTotal, maxTotal);
+        ApplyBounds(sliderPL1, pl1Bounds);
+        ApplyBounds(sliderPL2, pl2Bounds);
+
+        int pl1 = SanitizedLimit("limit_slow", pl1Bounds);
         if (pl1 <= 0)
         {
             pl1 = wmi.GetPptLimit(Platform.Linux.AsusAttributes.PptPl1Spl);
-            if (pl1 <= Mode.ModeControl.MinTotal || pl1 > maxTotal)
-                pl1 = Math.Min(maxTotal, (int)sliderPL1.Maximum);
+            if (pl1 <= minTotal || !pl1Bounds.Contains(pl1))
+                pl1 = Math.Min(pl1Bounds.Max, (int)sliderPL1.Maximum);
         }
 
-        int pl2 = SanitizedLimit("limit_fast", maxTotal);
+        int pl2 = SanitizedLimit("limit_fast", pl2Bounds);
         if (pl2 <= 0)
         {
             pl2 = wmi.GetPptLimit(Platform.Linux.AsusAttributes.PptPl2Sppt);
-            if (pl2 <= Mode.ModeControl.MinTotal || pl2 > maxTotal)
-                pl2 = Math.Min(maxTotal, (int)sliderPL2.Maximum);
+            if (pl2 <= minTotal || !pl2Bounds.Contains(pl2))
+                pl2 = Math.Min(pl2Bounds.Max, (int)sliderPL2.Maximum);
         }
 
         sliderPL1.Value = pl1;
@@ -1291,12 +1340,15 @@ public partial class FansWindow : Window
         gridFppt.IsVisible = hasFppt;
         if (hasFppt)
         {
-            int fppt = SanitizedLimit("limit_fppt", maxTotal);
+            var fpptBounds = Mode.PowerLimitBounds.For(wmi, Platform.Linux.AsusAttributes.PptFppt, minTotal, maxTotal);
+            ApplyBounds(sliderFppt, fpptBounds);
+
+            int fppt = SanitizedLimit("limit_fppt", fpptBounds);
             if (fppt <= 0)
             {
                 fppt = wmi.GetPptLimit(Platform.Linux.AsusAttributes.PptFppt);
-                if (fppt <= Mode.ModeControl.MinTotal || fppt > maxTotal)
-                    fppt = Math.Min(maxTotal, (int)sliderFppt.Maximum);
+                if (fppt <= minTotal || !fpptBounds.Contains(fppt))
+                    fppt = Math.Min(fpptBounds.Max, (int)sliderFppt.Maximum);
             }
             sliderFppt.Value = fppt;
             labelFppt.Text = $"{fppt}W";
@@ -1309,27 +1361,34 @@ public partial class FansWindow : Window
 
         BuildTdpPresets();
 
-        // Guard stays up through the helper builds above: any slider change
-        // they cause must not reach SchedulePLWrite (issue #151).
         _updatingPLSliders = false;
     }
 
-    // Saved per-mode watt limit, or 0 when unset / poisoned. Values at or
-    // below the slider floor come from bogus firmware readbacks, not the
-    // user; drop them from config so auto-apply stops re-sending them
-    // (issue #151: persisted 5W capped the CPU at 2000 MHz).
-    private static int SanitizedLimit(string key, int maxTotal)
+    private static void ApplyBounds(Slider slider, Mode.PowerLimitBounds bounds)
+    {
+        slider.Minimum = bounds.Min;
+        if (bounds.FromFirmware)
+            slider.Maximum = bounds.Max;
+    }
+
+    private static int SanitizedLimit(string key, Mode.PowerLimitBounds bounds)
     {
         int v = Helpers.AppConfig.GetMode(key);
         if (v <= 0)
             return 0;
-        if (v <= Mode.ModeControl.MinTotal || v > maxTotal)
+        int safe = bounds.Sanitize(v, Mode.ModeControl.MinTotal);
+        if (safe <= 0)
         {
             Helpers.Logger.WriteLine($"FansWindow: dropping poisoned {key}={v}W from config");
             Helpers.AppConfig.SetMode(key, 0);
             return 0;
         }
-        return v;
+        if (safe != v)
+        {
+            Helpers.Logger.WriteLine($"FansWindow: {key}={v}W outside {bounds.Min}-{bounds.Max}W, clamped to {safe}W");
+            Helpers.AppConfig.SetMode(key, safe);
+        }
+        return safe;
     }
 
     /// <summary>
@@ -1471,6 +1530,8 @@ public partial class FansWindow : Window
                 if (wmi.IsFeatureSupported(Platform.Linux.AsusAttributes.PptPlatformSppt))
                     wmi.SetPptLimit(Platform.Linux.AsusAttributes.PptPlatformSppt, ceiling);
             }
+
+            Fan.ManualFanService.Nudge();
         });
     }
 
@@ -1812,6 +1873,11 @@ public partial class FansWindow : Window
 
         panelUV.IsVisible = true;
 
+        // If BIOS locks Intel undervolting (OC Lock / UVP), show notice and disable controls.
+        bool locked = intel && App.IntelUv!.IsLocked;
+        labelUndervoltLocked.IsVisible = locked;
+        sliderCpuUV.IsEnabled = buttonApplyUV.IsEnabled = buttonResetUV.IsEnabled = checkApplyUV.IsEnabled = !locked;
+
         _updatingUV = true;
         try
         {
@@ -1907,7 +1973,7 @@ public partial class FansWindow : Window
         {
             int mode = Mode.Modes.GetCurrent();
             textModeCommand.Text = Helpers.AppConfig.GetString($"mode_command_{mode}") ?? "";
-            int reapply = Helpers.AppConfig.Get("reapply_time", 0);
+            int reapply = Helpers.AppConfig.GetReapplyTime();
             if (reapply < 0)
                 reapply = 0;
             numReapplyTime.Value = reapply;
@@ -2075,28 +2141,18 @@ public partial class FansWindow : Window
 
                     bool nvAttrWritten = false;
                     if (baseTgp != null)
-                    {
-                        wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvBaseTgp, baseTgp.Value);
-                        nvAttrWritten = true;
-                    }
+                        nvAttrWritten |= wmi.SetPptLimit(Platform.Linux.AsusAttributes.NvBaseTgp, baseTgp.Value);
                     if (maxTgp != null && _attrNvTgp != null)
-                    {
-                        wmi.SetPptLimit(_attrNvTgp, maxTgp.Value);
-                        nvAttrWritten = true;
-                    }
+                        nvAttrWritten |= wmi.SetPptLimit(_attrNvTgp, maxTgp.Value);
                     if (boost != null && _attrGpuBoost != null)
-                    {
-                        wmi.SetPptLimit(_attrGpuBoost, boost.Value);
-                        nvAttrWritten = true;
-                    }
+                        nvAttrWritten |= wmi.SetPptLimit(_attrGpuBoost, boost.Value);
                     if (temp != null && _attrGpuTemp != null)
-                    {
-                        wmi.SetPptLimit(_attrGpuTemp, temp.Value);
-                        nvAttrWritten = true;
-                    }
+                        nvAttrWritten |= wmi.SetPptLimit(_attrGpuTemp, temp.Value);
 
                     if (nvAttrWritten)
                         Gpu.GPUModeControl.RefreshNvidiaPowerd();
+
+                    Fan.ManualFanService.Nudge();
                 }
                 if (nv != null && nv.IsAvailable())
                 {
@@ -2196,8 +2252,7 @@ public partial class FansWindow : Window
         var range = wmi.GetAttributeRange(attr);
         if (range == null || range.Default <= 0)
             return false;
-        wmi.SetPptLimit(attr, range.Default);
-        return true;
+        return wmi.SetPptLimit(attr, range.Default);
     }
 
     private void ButtonCpuReset_Click(object? sender, RoutedEventArgs e)

@@ -96,9 +96,10 @@ public sealed class FakeAsusWmi : IHardwareControl
     public int GetMiniLedModeCount() => 0;
     public int GetScreenAutoBrightness() => -1;
     public void SetScreenAutoBrightness(bool enabled) { }
-    public void SetPptLimit(string attribute, int watts) { }
+    public Platform.Linux.AttrRange? AttributeRangeResult;
+    public bool SetPptLimit(string attribute, int watts) => true;
     public int GetPptLimit(string attribute) => -1;
-    public Platform.Linux.AttrRange? GetAttributeRange(Platform.Linux.AttrDef attr) => null;
+    public Platform.Linux.AttrRange? GetAttributeRange(Platform.Linux.AttrDef attr) => AttributeRangeResult;
     public int GetKeyboardBrightness() => 0;
     public void SetKeyboardBrightness(int level) { }
     public int KbdMaxBrightness => 3;

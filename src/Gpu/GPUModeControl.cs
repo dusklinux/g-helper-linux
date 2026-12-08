@@ -3338,6 +3338,8 @@ public class GPUModeControl
             if (stillBlocked)
                 return GpuSwitchResult.Failed;
 
+            if (!IsTestMode)
+                ApplyVulkanIcd(dgpuAvailable: true);
             OnLivePciTransition?.Invoke();
             return GpuSwitchResult.Applied;
         }
