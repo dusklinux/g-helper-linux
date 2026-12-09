@@ -387,10 +387,13 @@ public partial class MainWindow : Window
             // GPU fan info - compact for right-aligned display
             string gpuTempStr = gpuTemp > 0 ? Helpers.TempHelper.FormatTemp(gpuTemp) : "";
 
-            // GPU load: only show when dGPU is active (not in Eco mode)
+            // GPU load: only show when dGPU is active (not in Eco mode or runtime-idle)
             string gpuLoadStr = "";
             bool isEcoMode = wmi.GetGpuEco();
-            if (!isEcoMode && App.GpuControl?.IsAvailable() == true)
+            if (!isEcoMode
+                && App.GpuControl?.IsAvailable() == true
+                && !LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
+                && AppConfig.IsNotFalse("dgpu_monitor"))
             {
                 try
                 {

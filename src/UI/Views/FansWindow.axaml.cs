@@ -1631,7 +1631,11 @@ public partial class FansWindow : Window
 
         var nv = App.GpuControl as Gpu.NVidia.LinuxNvidiaGpuControl;
         bool eco = App.Wmi?.GetGpuEco() ?? false; // WMI read, fast
-        if (nv == null || !nv.IsAvailable() || eco)
+        if (nv == null
+            || !nv.IsAvailable()
+            || eco
+            || Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
+            || !Helpers.AppConfig.IsNotFalse("dgpu_monitor"))
         {
             _gpuLoadStr = "";
             return;

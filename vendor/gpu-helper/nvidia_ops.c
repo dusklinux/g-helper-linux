@@ -692,12 +692,116 @@ typedef int (*nvmlGetPowerUsage_fn)(void *dev, unsigned int *mW);
 typedef int (*nvmlGetThrottleReasons_fn)(void *dev, unsigned long long *reasons);
 typedef int (*nvmlGetMaxClock_fn)(void *dev, unsigned int type, unsigned int *clock);
 
+/* Passive sysfs token reader (trims trailing whitespace/newline). */
+static int read_sysfs_token(const char *path, char *buf, size_t sz)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(buf, (int)sz, f))
+    {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        buf[--n] = '\0';
+    return 1;
+}
+
+/* 3-state passive PCI runtime-PM guard matching LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry():
+ *   - PrimaryNvidia (boot_vga=1 or sole display GPU): returns 0 (allow NVML).
+ *   - NoNvidiaOnBus (Eco/absent): returns 1 (skip NVML).
+ *   - OffloadNvidia (hybrid secondary): returns 1 unless active, D0, and
+ *     (control != "auto" || runtime_usage > 0). */
+static int nvidia_dgpu_is_idle_or_suspended(void)
+{
+    DIR *dir = opendir("/sys/bus/pci/devices");
+    if (!dir)
+        return 1;
+
+    int primary_found = 0;
+    int offload_found = 0;
+    int non_nvidia_found = 0;
+    char offload_dir[256] = "";
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL)
+    {
+        if (de->d_name[0] == '.')
+            continue;
+
+        char p[PATH_BUF_SIZE];
+        char buf[64];
+
+        snprintf(p, sizeof(p), "/sys/bus/pci/devices/%.128s/class", de->d_name);
+        if (!read_sysfs_token(p, buf, sizeof(buf)))
+            continue;
+        if (strncmp(buf, "0x0300", 6) != 0 && strncmp(buf, "0x0302", 6) != 0)
+            continue;
+
+        snprintf(p, sizeof(p), "/sys/bus/pci/devices/%.128s/vendor", de->d_name);
+        if (!read_sysfs_token(p, buf, sizeof(buf)))
+            continue;
+
+        if (strncmp(buf, "0x10de", 6) == 0 || strncmp(buf, "0x10DE", 6) == 0)
+        {
+            snprintf(p, sizeof(p), "/sys/bus/pci/devices/%.128s/boot_vga", de->d_name);
+            if (read_sysfs_token(p, buf, sizeof(buf)) && strcmp(buf, "1") == 0)
+            {
+                primary_found = 1;
+            }
+            else if (!offload_found)
+            {
+                snprintf(offload_dir, sizeof(offload_dir), "/sys/bus/pci/devices/%.128s", de->d_name);
+                offload_found = 1;
+            }
+        }
+        else
+        {
+            non_nvidia_found = 1;
+        }
+    }
+    closedir(dir);
+
+    if (primary_found || (offload_found && !non_nvidia_found))
+        return 0; /* PrimaryNvidia */
+    if (!offload_found)
+        return 1; /* NoNvidiaOnBus */
+
+    char p[512];
+    char buf[64];
+
+    snprintf(p, sizeof(p), "%s/power/runtime_status", offload_dir);
+    if (!read_sysfs_token(p, buf, sizeof(buf)) || strcmp(buf, "active") != 0)
+        return 1;
+
+    snprintf(p, sizeof(p), "%s/power_state", offload_dir);
+    if (read_sysfs_token(p, buf, sizeof(buf)) && buf[0] != '\0'
+        && strcmp(buf, "D0") != 0 && strcmp(buf, "d0") != 0)
+        return 1;
+
+    snprintf(p, sizeof(p), "%s/power/control", offload_dir);
+    if (read_sysfs_token(p, buf, sizeof(buf)) && strcmp(buf, "auto") == 0)
+    {
+        snprintf(p, sizeof(p), "%s/power/runtime_usage", offload_dir);
+        if (!read_sysfs_token(p, buf, sizeof(buf)) || atoi(buf) <= 0)
+            return 1;
+    }
+
+    return 0;
+}
+
 /* Live GPU telemetry in a single NVML round-trip (~2-5 ms). Output:
  *   temp=N util=N clock=N mem-clock=N vram-used=N vram-total=N pstate=N
  *   power=N max-clock=N throttle=0xN
  * Keys are omitted when the query returns NOT_SUPPORTED (Pascal: no power). */
 int do_nvml_temp(void)
 {
+    if (nvidia_dgpu_is_idle_or_suspended())
+        return 0;
+
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     if (!lib)
     {
@@ -836,7 +940,6 @@ int do_nvml_temp(void)
 
     nvmlShutdown();
     dlclose(lib);
-    glog(LOG_INFO, "nvml-temp: queried");
     return 0;
 }
 
@@ -853,6 +956,9 @@ typedef int (*nvmlGetPowerMgmtMode_fn)(void *dev, int *mode);
 
 int do_nvml_info(void)
 {
+    if (nvidia_dgpu_is_idle_or_suspended())
+        return 0;
+
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     if (!lib)
     {
@@ -1066,6 +1172,9 @@ static void print_nvml_procs(void *dev, nvmlGetProcs_fn getProcs, int wide, cons
 
 int do_nvml_procs(void)
 {
+    if (nvidia_dgpu_is_idle_or_suspended())
+        return 0;
+
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     if (!lib)
     {

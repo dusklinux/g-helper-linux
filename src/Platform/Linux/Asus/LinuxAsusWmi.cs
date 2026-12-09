@@ -293,11 +293,13 @@ public class LinuxAsusWmi : IHardwareControl
         if (fanIndex == 1
             && !Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
             && !Gpu.NVidia.GpuQueryGate.IsPaused
+            && Helpers.AppConfig.IsNotFalse("dgpu_monitor")
             && Directory.Exists("/sys/module/nvidia"))
         {
             try
             {
-                var output = SysfsHelper.RunCommand("nvidia-smi", "--query-gpu=fan.speed --format=csv,noheader,nounits");
+                var output = SysfsHelper.RunCommandWithTimeout(
+                    "nvidia-smi", "--query-gpu=fan.speed --format=csv,noheader,nounits", 1200);
                 if (!string.IsNullOrWhiteSpace(output) && int.TryParse(output.Trim(), out int fanPercent) && fanPercent >= 0)
                     return -2 - fanPercent; // Encode: -2 means "percentage", value is -(2 + percent)
             }
@@ -313,11 +315,15 @@ public class LinuxAsusWmi : IHardwareControl
     /// </summary>
     public int? GetGpuFanPercent()
     {
-        if (!Directory.Exists("/sys/module/nvidia"))
+        if (!Directory.Exists("/sys/module/nvidia")
+            || Gpu.NVidia.GpuQueryGate.IsPaused
+            || Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
+            || !Helpers.AppConfig.IsNotFalse("dgpu_monitor"))
             return null;
         try
         {
-            var output = SysfsHelper.RunCommand("nvidia-smi", "--query-gpu=fan.speed --format=csv,noheader,nounits");
+            var output = SysfsHelper.RunCommandWithTimeout(
+                "nvidia-smi", "--query-gpu=fan.speed --format=csv,noheader,nounits", 1200);
             if (!string.IsNullOrWhiteSpace(output) && int.TryParse(output.Trim(), out int fanPercent) && fanPercent >= 0)
                 return fanPercent;
         }
@@ -1285,15 +1291,17 @@ public class LinuxAsusWmi : IHardwareControl
 
     private int GetGpuTemp()
     {
-        // Skip every NVIDIA read while the dGPU is suspended or idle with
-        // runtime PM on: probing it wakes it or resets its autosuspend timer.
-        bool nvSkip = Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry();
+        // Skip every NVIDIA read while paused, disabled by config, or while the
+        // dGPU is suspended / idle with runtime PM enabled.
+        bool nvAllowed = !Gpu.NVidia.GpuQueryGate.IsPaused
+            && !Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry()
+            && Helpers.AppConfig.IsNotFalse("dgpu_monitor");
 
         // Readings at or above 125°C are sensor glitches; drop them.
         const int MaxValidTemp = 125;
 
         // Try NVIDIA hwmon (cached lookup, no repeated filesystem scan)
-        var nvidiaHwmon = nvSkip ? null : SysfsHelper.FindHwmonByName("nvidia");
+        var nvidiaHwmon = nvAllowed ? SysfsHelper.FindHwmonByName("nvidia") : null;
         if (nvidiaHwmon != null)
         {
             int temp = SysfsHelper.ReadInt(Path.Combine(nvidiaHwmon, "temp1_input"), -1) / 1000;
@@ -1310,17 +1318,21 @@ public class LinuxAsusWmi : IHardwareControl
                 return temp;
         }
 
-        // Fallback: NVML via gpu-helper (~5ms, cached 1s)
-        int nvmlTemp = Gpu.NVidia.LinuxNvidiaGpuControl.GetTempViaNvml();
-        if (nvmlTemp > 0 && nvmlTemp < MaxValidTemp)
-            return nvmlTemp;
+        // Fallback: NVML via gpu-helper (~5ms, cached 2s)
+        if (nvAllowed)
+        {
+            int nvmlTemp = Gpu.NVidia.LinuxNvidiaGpuControl.GetTempViaNvml();
+            if (nvmlTemp > 0 && nvmlTemp < MaxValidTemp)
+                return nvmlTemp;
+        }
 
-        // Last resort: nvidia-smi fork (~200ms)
-        if (!nvSkip && !Gpu.NVidia.GpuQueryGate.IsPaused && Directory.Exists("/sys/module/nvidia"))
+        // Last resort: timeout-bounded nvidia-smi fork
+        if (nvAllowed && Directory.Exists("/sys/module/nvidia"))
         {
             try
             {
-                var output = SysfsHelper.RunCommand("nvidia-smi", "--query-gpu=temperature.gpu --format=csv,noheader,nounits");
+                var output = SysfsHelper.RunCommandWithTimeout(
+                    "nvidia-smi", "--query-gpu=temperature.gpu --format=csv,noheader,nounits", 1200);
                 if (!string.IsNullOrWhiteSpace(output) && int.TryParse(output.Trim(), out int smiTemp) && smiTemp > 0 && smiTemp < MaxValidTemp)
                     return smiTemp;
             }

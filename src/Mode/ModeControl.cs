@@ -551,6 +551,7 @@ public class ModeControl
     // path so a cold start with auto_apply_gpu off never clobbers GPU state
     // set by external tools (issue #151).
     private static bool _gpuTuningApplied;
+    private static bool _memClockLockApplied;
 
     private void AutoGpuPower(int mode)
     {
@@ -610,7 +611,8 @@ public class ModeControl
         if (nvAttrWritten)
             Gpu.GPUModeControl.RefreshNvidiaPowerd();
 
-        if (nvCtl != null && nvCtl.IsAvailable())
+        if (nvCtl != null && nvCtl.IsAvailable()
+            && !Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry())
         {
             int gpuPowerLim = Helpers.AppConfig.GetMode("gpu_power_lim");
             int gpuClockLock = Helpers.AppConfig.GetMode("gpu_clock_lock");
@@ -623,12 +625,21 @@ public class ModeControl
             {
                 nvCtl.ApplyAll(
                     gpuPowerLim > 0 ? gpuPowerLim : null,
-                    gpuClockLock > 0 ? gpuClockLock : 0,
+                    gpuClockLock > 0 ? gpuClockLock : -1,
                     haveOffsets ? gpuClockCore : (int?)null,
                     haveOffsets ? gpuClockMem : (int?)null,
                     interactive: false);
             }
-            nvCtl.ApplyMemClockLock(gpuMemLock > 0 ? gpuMemLock : 0, interactive: false);
+            if (gpuMemLock > 0)
+            {
+                nvCtl.ApplyMemClockLock(gpuMemLock, interactive: false);
+                _memClockLockApplied = true;
+            }
+            else if (_memClockLockApplied)
+            {
+                nvCtl.ApplyMemClockLock(0, interactive: false);
+                _memClockLockApplied = false;
+            }
         }
 
         _gpuTuningApplied = true;
@@ -646,16 +657,24 @@ public class ModeControl
         if (nvAttrWritten)
             Gpu.GPUModeControl.RefreshNvidiaPowerd();
 
-        if (nv != null && nv.IsAvailable())
+        if (nv != null && nv.IsAvailable()
+            && !Gpu.NVidia.LinuxNvidiaGpuControl.ShouldSkipDgpuTelemetry())
         {
             int? defaultW = nv.GetPowerLimits()?.defaultW;
             bool nvmlOk = nv.IsClockOffsetSupported();
             nv.ApplyAll(defaultW, 0, nvmlOk ? 0 : (int?)null, nvmlOk ? 0 : (int?)null, interactive: false);
-            nv.ApplyMemClockLock(0, interactive: false);
+            if (_memClockLockApplied)
+            {
+                nv.ApplyMemClockLock(0, interactive: false);
+                _memClockLockApplied = false;
+            }
+        }
+        else
+        {
+            _memClockLockApplied = false;
         }
     }
 
-    /// <summary>Returns true when the attribute was actually written.</summary>
     private static bool WriteFwAttrDefault(Platform.IHardwareControl wmi, Platform.Linux.AttrDef attr)
     {
         if (!wmi.IsFeatureSupported(attr))

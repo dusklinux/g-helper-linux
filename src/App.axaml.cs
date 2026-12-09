@@ -428,9 +428,6 @@ public class App : Application
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 Install.Installer.CheckAndPromptAtStartup(MainWindowInstance));
 
-            if (MainWindowInstance != null)
-                UI.Views.UpdatesWindow.CheckForUpdateAtStartup(MainWindowInstance);
-
             // Register Unix signal handlers for clean shutdown on SIGTERM/SIGINT
             // This prevents KDE/GNOME from hanging on logout/reboot
             RegisterSignalHandlers(desktop);

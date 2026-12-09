@@ -1508,6 +1508,7 @@ public class GPUModeControl
             // holder kill (e.g. powerdevil pinned the nvidia I2C bus).
             RestartStoppedHolderServices();
             Logger.WriteLine("GPUModeControl: dGPU enabled");
+            NVidia.LinuxNvidiaGpuControl.ResetDgpuPathCache();
             NVidia.LinuxNvidiaGpuControl.ResetSmiBreaker();
             NVidia.GpuQueryGate.Resume();
             // Re-apply (or reset) the current mode's GPU tuning now the dGPU is
@@ -3340,6 +3341,7 @@ public class GPUModeControl
 
             if (!IsTestMode)
                 ApplyVulkanIcd(dgpuAvailable: true);
+            LinuxNvidiaGpuControl.ResetDgpuPathCache();
             OnLivePciTransition?.Invoke();
             return GpuSwitchResult.Applied;
         }
@@ -3372,6 +3374,8 @@ public class GPUModeControl
             Logger.WriteLine($"GPUModeControl: PCI-removing {node}");
             RunPciRemove(node);
         }
+
+        LinuxNvidiaGpuControl.ResetDgpuPathCache();
     }
 
     /// <summary>

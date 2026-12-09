@@ -57,7 +57,7 @@
                     <TextBlock x:Name="labelLegendUpToDate" Text="Up to date" Foreground="{DynamicResource TextDim}" FontSize="11" VerticalAlignment="Center" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="4">
-                    <Border Width="12" Height="12" CornerRadius="2" Background="#FF2020" />
+                    <Border Width="12" Height="12" CornerRadius="2" Background="{DynamicResource TextForeground}" />
                     <TextBlock x:Name="labelLegendUpdateAvailable" Text="Update available" Foreground="{DynamicResource TextDim}" FontSize="11" VerticalAlignment="Center" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="4">
@@ -98,14 +98,6 @@
                     <TextBlock x:Name="labelSysFilesResult" Text=""
                                Foreground="{DynamicResource TextDim}" FontSize="11" Margin="0,6,0,0"
                                IsVisible="False" TextWrapping="Wrap" />
-                </StackPanel>
-            </Border>
-
-            <!-- G-Helper Linux self-update -->
-            <TextBlock x:Name="labelGHelperSection" Text="G-Helper Linux" Foreground="{DynamicResource TextForeground}" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,4" />
-            <Border Background="{DynamicResource PanelBackground}" CornerRadius="6" Padding="10,6">
-                <StackPanel x:Name="panelSelfUpdate" Spacing="4">
-                    <TextBlock x:Name="labelSelfUpdateStatus" Text="Checking for updates..." Foreground="{DynamicResource TextDim}" FontSize="12" />
                 </StackPanel>
             </Border>
 

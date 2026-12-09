@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Net.Http;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
@@ -10,15 +8,10 @@ using GHelper.Linux.I18n;
 
 namespace GHelper.Linux.UI.Views;
 
-// Renders the project CHANGELOG.md inside an Avalonia window. Fetches the
-// live copy from GitHub raw on Loaded, falls back to the binary's embedded
-// copy if the network fails. Images are fetched async by the renderer.
+// Renders the binary's embedded CHANGELOG.md inside an Avalonia window
+// without making any network requests.
 public partial class ChangelogWindow : Window
 {
-    private const string ChangelogUrl =
-        "https://raw.githubusercontent.com/dusklinux/g-helper-linux/master/CHANGELOG.md";
-    private const string ChangelogBrowserUrl =
-        "https://github.com/dusklinux/g-helper-linux/blob/master/CHANGELOG.md";
     private const string EmbeddedResourceName = "GHelper.Linux.CHANGELOG.md";
 
     private readonly List<Bitmap> _bitmapSink = new();
@@ -26,6 +19,7 @@ public partial class ChangelogWindow : Window
     public ChangelogWindow()
     {
         InitializeComponent();
+        buttonOpenBrowser.IsVisible = false;
 
         Labels.LanguageChanged += ApplyLabels;
         ApplyLabels();
@@ -38,44 +32,20 @@ public partial class ChangelogWindow : Window
     {
         Title = Labels.Get("changelog_title");
         labelTitle.Text = Labels.Get("changelog_title");
-        buttonOpenBrowser.Content = Labels.Get("changelog_open_browser");
         labelLoading.Text = Labels.Get("changelog_loading");
     }
 
     private async Task LoadAsync()
     {
-        string? markdown = await FetchRemoteAsync();
-        string source = "network";
-        if (markdown == null)
-        {
-            markdown = LoadEmbedded();
-            source = "embedded";
-        }
+        string? markdown = await Task.Run(LoadEmbedded);
         if (markdown == null)
         {
             await Dispatcher.UIThread.InvokeAsync(() => ShowError(Labels.Get("changelog_load_failed")));
             return;
         }
-        Logger.WriteLine($"ChangelogWindow: rendering changelog from {source} ({markdown.Length} chars)");
+        Logger.WriteLine($"ChangelogWindow: rendering changelog from embedded ({markdown.Length} chars)");
         var blocks = ChangelogParser.Parse(markdown);
         await Dispatcher.UIThread.InvokeAsync(() => Render(blocks));
-    }
-
-    private static async Task<string?> FetchRemoteAsync()
-    {
-        try
-        {
-            using var http = new HttpClient();
-            http.DefaultRequestHeaders.Add("User-Agent",
-                "G-Helper-Linux/" + AppConfig.AppVersion);
-            http.Timeout = TimeSpan.FromSeconds(8);
-            return await http.GetStringAsync(ChangelogUrl);
-        }
-        catch (Exception ex)
-        {
-            Logger.WriteLine($"ChangelogWindow: remote fetch failed: {ex.Message}");
-            return null;
-        }
     }
 
     private static string? LoadEmbedded()
@@ -94,7 +64,7 @@ public partial class ChangelogWindow : Window
         }
         catch (Exception ex)
         {
-            Logger.WriteLine($"ChangelogWindow: embedded fallback failed: {ex.Message}");
+            Logger.WriteLine($"ChangelogWindow: embedded load failed: {ex.Message}");
             return null;
         }
     }
@@ -111,7 +81,7 @@ public partial class ChangelogWindow : Window
         panelBody.Children.Add(new TextBlock
         {
             Text = message,
-            Foreground = new SolidColorBrush(Color.Parse("#FF8080")),
+            Foreground = MatugenTheme.GetAccentBrush(),
             FontSize = 13,
             Margin = new Avalonia.Thickness(0, 12, 0, 0),
             TextWrapping = TextWrapping.Wrap,
@@ -131,16 +101,8 @@ public partial class ChangelogWindow : Window
             _bitmapSink.Clear();
         }
     }
-
     private void ButtonOpenBrowser_Click(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(ChangelogBrowserUrl) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            Logger.WriteLine($"ChangelogWindow: open in browser failed: {ex.Message}");
-        }
+        // Browser link disabled in local fork (button hidden).
     }
 }

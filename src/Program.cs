@@ -76,9 +76,136 @@ class Program
 
     private static void SetGpuPreferenceEnv()
     {
+        if (IsExplicitNvidiaOffload() || IsNvidiaPrimaryGpu())
+            return;
+
         SetIfUnset("__NV_PRIME_RENDER_OFFLOAD", "0");
         SetIfUnset("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         SetIfUnset("DRI_PRIME", "0");
+
+        string eglVendors = DiscoverNonNvidiaJsonManifests(
+            "/etc/glvnd/egl_vendor.d",
+            "/usr/share/glvnd/egl_vendor.d");
+        if (!string.IsNullOrEmpty(eglVendors))
+            SetIfUnset("__EGL_VENDOR_LIBRARY_FILENAMES", eglVendors);
+
+        string vkIcds = DiscoverNonNvidiaJsonManifests(
+            "/etc/vulkan/icd.d",
+            "/usr/share/vulkan/icd.d");
+        if (!string.IsNullOrEmpty(vkIcds))
+        {
+            SetIfUnset("VK_DRIVER_FILES", vkIcds);
+            SetIfUnset("VK_ICD_FILENAMES", vkIcds);
+        }
+    }
+
+    private static bool IsExplicitNvidiaOffload()
+    {
+        if (Environment.GetEnvironmentVariable("__NV_PRIME_RENDER_OFFLOAD") == "1")
+            return true;
+        if (string.Equals(Environment.GetEnvironmentVariable("__GLX_VENDOR_LIBRARY_NAME"), "nvidia", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.Equals(Environment.GetEnvironmentVariable("GBM_BACKEND"), "nvidia-drm", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
+    }
+
+    private static bool IsNvidiaPrimaryGpu()
+    {
+        try
+        {
+            // Honor Hyprland/Aquamarine primary DRM device when configured.
+            string? aqDevices = Environment.GetEnvironmentVariable("AQ_DRM_DEVICES");
+            if (!string.IsNullOrEmpty(aqDevices))
+            {
+                string? first = aqDevices.Split(':', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                if (!string.IsNullOrEmpty(first))
+                {
+                    string resolved = File.ResolveLinkTarget(first, returnFinalTarget: true)?.FullName ?? first;
+                    string card = Path.GetFileName(resolved);
+                    string vendorPath = Path.Combine("/sys/class/drm", card, "device/vendor");
+                    if (File.Exists(vendorPath))
+                    {
+                        string vendor = File.ReadAllText(vendorPath).Trim();
+                        return vendor.StartsWith("0x10de", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+
+            // Passive PCI fallback: NVIDIA is primary if it is boot_vga (without a non-NVIDIA boot_vga)
+            // or if it is the sole display controller on the bus.
+            const string pciRoot = "/sys/bus/pci/devices";
+            if (!Directory.Exists(pciRoot))
+                return false;
+
+            bool hasNvidia = false, hasOther = false;
+            bool nvidiaBootVga = false, otherBootVga = false;
+
+            foreach (var dev in Directory.EnumerateDirectories(pciRoot))
+            {
+                string clsPath = Path.Combine(dev, "class");
+                if (!File.Exists(clsPath))
+                    continue;
+                string cls = File.ReadAllText(clsPath).Trim();
+                if (!cls.StartsWith("0x0300", StringComparison.Ordinal)
+                    && !cls.StartsWith("0x0302", StringComparison.Ordinal))
+                    continue;
+
+                string vendorPath = Path.Combine(dev, "vendor");
+                if (!File.Exists(vendorPath))
+                    continue;
+                string vendor = File.ReadAllText(vendorPath).Trim();
+                string bootPath = Path.Combine(dev, "boot_vga");
+                bool isBoot = File.Exists(bootPath) && File.ReadAllText(bootPath).Trim() == "1";
+
+                if (vendor.StartsWith("0x10de", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasNvidia = true;
+                    if (isBoot)
+                        nvidiaBootVga = true;
+                }
+                else
+                {
+                    hasOther = true;
+                    if (isBoot)
+                        otherBootVga = true;
+                }
+            }
+
+            return hasNvidia && (!hasOther || (nvidiaBootVga && !otherBootVga));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string DiscoverNonNvidiaJsonManifests(params string[] dirs)
+    {
+        var byName = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var dir in dirs)
+        {
+            try
+            {
+                if (!Directory.Exists(dir))
+                    continue;
+                foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
+                {
+                    string name = Path.GetFileName(file);
+                    if (name.Contains("nvidia", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    byName.TryAdd(name, file);
+                }
+            }
+            catch { }
+        }
+
+        if (byName.Count == 0)
+            return "";
+
+        return string.Join(":", byName
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => kv.Value));
     }
 
     private static void SetIfUnset(string name, string value)

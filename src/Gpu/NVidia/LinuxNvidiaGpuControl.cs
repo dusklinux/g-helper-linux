@@ -30,16 +30,18 @@ public class LinuxNvidiaGpuControl : IGpuControl
     public LinuxNvidiaGpuControl()
     {
         _hwmonDir = SysfsHelper.FindHwmonByName("nvidia");
-        _gpuName = QueryGpuName();
-        _available = !string.IsNullOrEmpty(_gpuName);
+
+        string? pciDir = FindNvidiaDisplayPciDir();
+        _available = pciDir != null && Directory.Exists("/sys/module/nvidia");
+        _gpuName = _available ? ReadPciGpuName(pciDir!) : null;
 
         if (_available)
         {
-            Helpers.Logger.WriteLine($"NVIDIA GPU found: {_gpuName ?? "unknown"}");
+            Helpers.Logger.WriteLine($"NVIDIA GPU found (passive): {_gpuName ?? "NVIDIA GPU"}");
         }
         else
         {
-            Helpers.Logger.WriteLine("NVIDIA GPU not available (nvidia-smi not found or no GPU)");
+            Helpers.Logger.WriteLine("NVIDIA GPU not available (no PCI device or nvidia module not loaded)");
         }
     }
 
@@ -47,13 +49,14 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     public string? GetGpuName() => _gpuName;
 
-    // One nvml-temp spawn per second, shared by every temperature reader.
-    private const int NvmlTempCacheMs = 1000;
+    // One nvml-temp spawn per 2s, shared by every temperature reader.
+    private const int NvmlTempCacheMs = 2000;
+    private static readonly object _nvmlTempLock = new();
     private static long _nvmlTempAt = -NvmlTempCacheMs;
     private static int _nvmlTemp = -1;
 
     /// <summary>
-    /// Fast GPU temp read via gpu-helper nvml-temp (~5ms, cached 1s, no nvidia-smi fork).
+    /// Fast GPU temp read via gpu-helper nvml-temp (~5ms, cached 2s, no nvidia-smi fork).
     /// Returns the temperature in Celsius or -1 on failure.
     /// Usable as a static fallback from both ASUS and Lenovo WMI backends.
     /// </summary>
@@ -69,13 +72,17 @@ public class LinuxNvidiaGpuControl : IGpuControl
             return -1;
         if (!NvidiaProcessScanner.EnsureHelper())
             return -1;
-        long now = Environment.TickCount64;
-        if (now - _nvmlTempAt >= NvmlTempCacheMs)
+
+        lock (_nvmlTempLock)
         {
-            _nvmlTempAt = now;
-            _nvmlTemp = ReadNvmlTemp();
+            long now = Environment.TickCount64;
+            if (now - _nvmlTempAt >= NvmlTempCacheMs)
+            {
+                _nvmlTempAt = now;
+                _nvmlTemp = ReadNvmlTemp();
+            }
+            return _nvmlTemp;
         }
-        return _nvmlTemp;
     }
 
     private static int ReadNvmlTemp()
@@ -102,6 +109,9 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     public int? GetCurrentTemp()
     {
+        if (ShouldSkipDgpuTelemetry())
+            return null;
+
         // Method 1: hwmon sysfs (fastest, no process spawn)
         if (_hwmonDir != null)
         {
@@ -120,20 +130,27 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     // One nvidia-smi spawn per monitor tick, shared by load, power and VRAM.
     private const int SmiStatsCacheMs = 500;
+    private readonly object _smiStatsLock = new();
     private long _smiStatsAt = -SmiStatsCacheMs;
     private string[] _smiStats = [];
 
     /// <summary>utilization.gpu, power.draw, memory.used, memory.total; empty when nvidia-smi fails.</summary>
     private string[] SmiStats()
     {
-        long now = Environment.TickCount64;
-        if (now - _smiStatsAt >= SmiStatsCacheMs)
+        if (ShouldSkipDgpuTelemetry())
+            return [];
+
+        lock (_smiStatsLock)
         {
-            _smiStatsAt = now;
-            _smiStats = RunNvidiaSmi("--query-gpu=utilization.gpu,power.draw,memory.used,memory.total",
-                "--format=csv,noheader,nounits")?.Split(',', StringSplitOptions.TrimEntries) ?? [];
+            long now = Environment.TickCount64;
+            if (now - _smiStatsAt >= SmiStatsCacheMs)
+            {
+                _smiStatsAt = now;
+                _smiStats = RunNvidiaSmi("--query-gpu=utilization.gpu,power.draw,memory.used,memory.total",
+                    "--format=csv,noheader,nounits")?.Split(',', StringSplitOptions.TrimEntries) ?? [];
+            }
+            return _smiStats;
         }
-        return _smiStats;
     }
 
     // Utilization
@@ -743,10 +760,96 @@ public class LinuxNvidiaGpuControl : IGpuControl
 
     // Private helpers
 
-    private string? QueryGpuName()
+    private static string? FindNvidiaDisplayPciDir()
     {
-        var output = RunNvidiaSmi("--query-gpu=name", "--format=csv,noheader");
-        return output?.Trim();
+        try
+        {
+            const string pciRoot = "/sys/bus/pci/devices";
+            if (!Directory.Exists(pciRoot))
+                return null;
+
+            string? fallback = null;
+            foreach (var dev in Directory.EnumerateDirectories(pciRoot))
+            {
+                string cls = SysfsHelper.ReadAttribute(Path.Combine(dev, "class")) ?? "";
+                if (!cls.StartsWith("0x0300", StringComparison.Ordinal)
+                    && !cls.StartsWith("0x0302", StringComparison.Ordinal))
+                    continue;
+                string vendor = SysfsHelper.ReadAttribute(Path.Combine(dev, "vendor")) ?? "";
+                if (!vendor.StartsWith("0x10de", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (SysfsHelper.ReadInt(Path.Combine(dev, "boot_vga"), 0) != 1)
+                    return dev;
+                fallback ??= dev;
+            }
+            return fallback;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ReadPciGpuName(string pciDir)
+    {
+        try
+        {
+            string? devHex = SysfsHelper.ReadAttribute(Path.Combine(pciDir, "device"))?.Trim();
+            if (!string.IsNullOrEmpty(devHex))
+            {
+                if (devHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    devHex = devHex.Substring(2);
+                devHex = devHex.ToLowerInvariant();
+
+                string[] pciIdsPaths = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
+                foreach (var idsPath in pciIdsPaths)
+                {
+                    if (!File.Exists(idsPath))
+                        continue;
+
+                    bool inNvidia = false;
+                    foreach (var line in File.ReadLines(idsPath))
+                    {
+                        if (line.Length == 0 || line[0] == '#')
+                            continue;
+
+                        if (line[0] != '\t')
+                        {
+                            if (inNvidia)
+                                break;
+                            if (line.StartsWith("10de", StringComparison.OrdinalIgnoreCase)
+                                && line.Length > 4 && char.IsWhiteSpace(line[4]))
+                                inNvidia = true;
+                            continue;
+                        }
+
+                        if (!inNvidia || line.Length < 6 || line[1] == '\t')
+                            continue;
+
+                        if (line.AsSpan(1, 4).Equals(devHex.AsSpan(), StringComparison.OrdinalIgnoreCase)
+                            && char.IsWhiteSpace(line[5]))
+                        {
+                            string raw = line.Substring(5).Trim();
+                            int lb = raw.IndexOf('[');
+                            int rb = lb >= 0 ? raw.IndexOf(']', lb + 1) : -1;
+                            string model = (lb >= 0 && rb > lb + 1)
+                                ? raw.Substring(lb + 1, rb - lb - 1).Trim()
+                                : raw;
+                            if (!string.IsNullOrEmpty(model))
+                                return model.StartsWith("NVIDIA", StringComparison.OrdinalIgnoreCase)
+                                    ? model
+                                    : $"NVIDIA {model}";
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        catch { }
+
+        return "NVIDIA GPU";
     }
 
     // Circuit breaker: when the dGPU is wedged/absent, nvidia-smi hangs until its
@@ -765,62 +868,172 @@ public class LinuxNvidiaGpuControl : IGpuControl
     // pile, so give up entirely once this many cooldowns pass with no success.
     private const int SmiCooldownsBeforeHold = 4;
 
-    // dGPU runtime-PM guard. A runtime-suspended (D3cold) dGPU is healthy but
-    // powered down. Reading power/runtime_status is passive, but any nvidia-smi
-    // or NVML query resumes it from D3cold and defeats Optimus power saving - so
-    // telemetry reads short-circuit while it is suspended. The PCI path is
-    // stable, so it is cached once found; if absent (e.g. booted in Eco) we
-    // re-scan slowly so it appears after a later switch to Standard.
-    private static string? _rtStatusPath;
+    // 3-state passive PCI runtime-PM guard:
+    //   - PrimaryNvidia: NVIDIA drives primary display (MUX Ultimate or single GPU) -> never skip.
+    //   - NoNvidiaOnBus: dGPU absent (Eco/removed) -> always skip.
+    //   - OffloadNvidia: hybrid secondary dGPU -> skip unless active, D0, and held (runtime_usage > 0 when control=auto).
+    private enum NvidiaTopologyState
+    {
+        Unknown,
+        NoNvidiaOnBus,
+        PrimaryNvidia,
+        OffloadNvidia
+    }
+
+    private static readonly object _rtCacheLock = new();
+    private static NvidiaTopologyState _topologyState = NvidiaTopologyState.Unknown;
+    private static string? _dgpuPciDir;
     private static DateTime _rtRescanUtc;
 
-    /// <summary>True when the discrete NVIDIA GPU is runtime-suspended (D3cold).
-    /// Passive sysfs read; callers use it to avoid waking the dGPU for telemetry.</summary>
-    public static bool IsDgpuSuspended()
+    /// <summary>Drop the cached PCI topology/path (call on live Eco &lt;-&gt; Standard transitions).</summary>
+    public static void ResetDgpuPathCache()
     {
-        if (_rtStatusPath == null && DateTime.UtcNow >= _rtRescanUtc)
+        lock (_rtCacheLock)
         {
-            _rtRescanUtc = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            _topologyState = NvidiaTopologyState.Unknown;
+            _dgpuPciDir = null;
+            _rtRescanUtc = DateTime.MinValue;
+        }
+    }
+
+    private static (NvidiaTopologyState state, string? pciDir) GetTopologySnapshot()
+    {
+        lock (_rtCacheLock)
+        {
+            if ((_topologyState == NvidiaTopologyState.OffloadNvidia
+                 || _topologyState == NvidiaTopologyState.PrimaryNvidia)
+                && _dgpuPciDir != null)
+            {
+                if (Directory.Exists(_dgpuPciDir))
+                    return (_topologyState, _dgpuPciDir);
+
+                // PCI device disappeared (e.g., live switch to Eco).
+                _topologyState = NvidiaTopologyState.NoNvidiaOnBus;
+                _dgpuPciDir = null;
+                _rtRescanUtc = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                return (_topologyState, null);
+            }
+
+            if (_topologyState != NvidiaTopologyState.Unknown && DateTime.UtcNow < _rtRescanUtc)
+                return (_topologyState, _dgpuPciDir);
+
+            _rtRescanUtc = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+
+            string? primaryDir = null;
+            string? offloadDir = null;
+            bool hasNonNvidia = false;
+
             try
             {
-                foreach (var dev in Directory.EnumerateDirectories("/sys/bus/pci/devices"))
+                const string pciRoot = "/sys/bus/pci/devices";
+                if (Directory.Exists(pciRoot))
                 {
-                    string cls = SysfsHelper.ReadAttribute(Path.Combine(dev, "class")) ?? "";
-                    if (!cls.StartsWith("0x0300", StringComparison.Ordinal)
-                        && !cls.StartsWith("0x0302", StringComparison.Ordinal))
-                        continue;
-                    if (SysfsHelper.ReadInt(Path.Combine(dev, "boot_vga"), 0) == 1)
-                        continue; // iGPU
-                    if ((SysfsHelper.ReadAttribute(Path.Combine(dev, "vendor")) ?? "")
-                        .StartsWith("0x10de", StringComparison.OrdinalIgnoreCase))
+                    foreach (var dev in Directory.EnumerateDirectories(pciRoot))
                     {
-                        _rtStatusPath = Path.Combine(dev, "power/runtime_status");
-                        break;
+                        string cls = SysfsHelper.ReadAttribute(Path.Combine(dev, "class")) ?? "";
+                        if (!cls.StartsWith("0x0300", StringComparison.Ordinal)
+                            && !cls.StartsWith("0x0302", StringComparison.Ordinal))
+                            continue;
+
+                        string vendor = SysfsHelper.ReadAttribute(Path.Combine(dev, "vendor")) ?? "";
+                        if (vendor.StartsWith("0x10de", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (SysfsHelper.ReadInt(Path.Combine(dev, "boot_vga"), 0) == 1)
+                                primaryDir ??= dev;
+                            else
+                                offloadDir ??= dev;
+                        }
+                        else
+                        {
+                            hasNonNvidia = true;
+                        }
                     }
                 }
             }
             catch { }
+
+            if (primaryDir != null)
+            {
+                _dgpuPciDir = primaryDir;
+                _topologyState = NvidiaTopologyState.PrimaryNvidia;
+            }
+            else if (offloadDir != null && hasNonNvidia)
+            {
+                _dgpuPciDir = offloadDir;
+                _topologyState = NvidiaTopologyState.OffloadNvidia;
+            }
+            else if (offloadDir != null)
+            {
+                _dgpuPciDir = offloadDir;
+                _topologyState = NvidiaTopologyState.PrimaryNvidia;
+            }
+            else
+            {
+                _dgpuPciDir = null;
+                _topologyState = NvidiaTopologyState.NoNvidiaOnBus;
+            }
+
+            return (_topologyState, _dgpuPciDir);
         }
-        return _rtStatusPath != null
-            && SysfsHelper.ReadAttribute(_rtStatusPath) == "suspended";
     }
 
-    /// <summary>True when periodic telemetry must skip the dGPU: it is either
-    /// runtime-suspended, or idle with runtime PM enabled (control=auto,
-    /// usage_count=0). Polling an idle-active dGPU resets its autosuspend
-    /// timer on every query, so it never reaches D3cold (issue #157).</summary>
+    /// <summary>True when the discrete offload NVIDIA GPU is not actively in D0
+    /// (suspended, suspending, resuming, or D3cold/D3hot). Passive sysfs read.</summary>
+    public static bool IsDgpuSuspended()
+    {
+        var (state, pciDir) = GetTopologySnapshot();
+        if (state != NvidiaTopologyState.OffloadNvidia || pciDir == null)
+            return false;
+
+        if (!Directory.Exists(pciDir))
+        {
+            ResetDgpuPathCache();
+            return true;
+        }
+
+        string? rtStatus = SysfsHelper.ReadAttribute(Path.Combine(pciDir, "power/runtime_status"));
+        if (rtStatus != "active")
+            return true;
+
+        string? powerState = SysfsHelper.ReadAttribute(Path.Combine(pciDir, "power_state"));
+        if (!string.IsNullOrEmpty(powerState)
+            && !string.Equals(powerState, "D0", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>True when telemetry must skip the NVIDIA GPU: absent from bus,
+    /// runtime-suspended/transitioning/not-D0, or idle with runtime PM enabled
+    /// (control=auto, runtime_usage &lt;= 0).</summary>
     public static bool ShouldSkipDgpuTelemetry()
     {
-        if (IsDgpuSuspended())
+        var (state, pciDir) = GetTopologySnapshot();
+        if (state == NvidiaTopologyState.NoNvidiaOnBus)
             return true;
-        if (_rtStatusPath == null)
+        if (state == NvidiaTopologyState.PrimaryNvidia || pciDir == null)
             return false;
-        var powerDir = Path.GetDirectoryName(_rtStatusPath)!;
-        // control=on means runtime PM is off; polling cannot break anything.
-        if (SysfsHelper.ReadAttribute(Path.Combine(powerDir, "control")) != "auto")
-            return false;
-        // usage_count=0: no client holds the GPU, suspend is pending.
-        return SysfsHelper.ReadInt(Path.Combine(powerDir, "runtime_usage"), -1) == 0;
+
+        if (!Directory.Exists(pciDir))
+        {
+            ResetDgpuPathCache();
+            return true;
+        }
+
+        string? rtStatus = SysfsHelper.ReadAttribute(Path.Combine(pciDir, "power/runtime_status"));
+        if (rtStatus != "active")
+            return true;
+
+        string? powerState = SysfsHelper.ReadAttribute(Path.Combine(pciDir, "power_state"));
+        if (!string.IsNullOrEmpty(powerState)
+            && !string.Equals(powerState, "D0", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (SysfsHelper.ReadAttribute(Path.Combine(pciDir, "power/control")) == "auto"
+            && SysfsHelper.ReadInt(Path.Combine(pciDir, "power/runtime_usage"), 0) <= 0)
+            return true;
+
+        return false;
     }
 
     /// <summary>
@@ -840,8 +1053,8 @@ public class LinuxNvidiaGpuControl : IGpuControl
         if (GpuQueryGate.IsPaused)
             return null;
 
-        // Never wake a runtime-suspended dGPU just to read telemetry.
-        if (IsDgpuSuspended())
+        // Never wake a suspended, idle-autosuspending, or absent offload dGPU.
+        if (ShouldSkipDgpuTelemetry())
             return null;
 
         if (DateTime.UtcNow < _smiCooldownUntilUtc)
