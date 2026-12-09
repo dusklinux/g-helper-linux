@@ -155,7 +155,10 @@ public static class ManualFanService
             Shift: AppConfig.Get("fan_shift", 0),
             Avg: AppConfig.Get("fan_avg", -1),
             ZeroHysteresis: AppConfig.Get("fan_zero_hysteresis", 8),
-            MinSpinSeconds: AppConfig.Get("fan_min_spin_sec", 8));
+            MinSpinSeconds: AppConfig.Get("fan_min_spin_sec", 8),
+            MaxDuty: AppConfig.Get("fan_max_duty", ManualFanPolicy.DefaultMaxDuty),
+            MaxStepUp: AppConfig.Get("fan_step_up", 8),
+            MaxStepDown: AppConfig.Get("fan_step_down", 6));
 
         var step = _policy.Next(wmi.DeviceGet(TempCpuDevId), wmi.DeviceGet(TempGpuDevId), _fans, blend, Curve);
 

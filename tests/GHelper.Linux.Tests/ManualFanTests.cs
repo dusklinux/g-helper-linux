@@ -125,7 +125,7 @@ public static class ManualFanTests
         Console.WriteLine();
         Console.WriteLine("--- ManualFanPolicy ---");
 
-        var own = new FanBlend(Window: 1, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 0);
+        var own = new FanBlend(Window: 1, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 0, MaxDuty: 70, MaxStepUp: 100, MaxStepDown: 100);
         byte[] DualCurve(int fan) => fan == 1 ? GpuZeroRpmCurve() : CpuZeroRpmCurve();
 
         Harness.Scenario("Policy_AlwaysOnCurve_FollowsOwnSensor", _ =>
@@ -166,7 +166,7 @@ public static class ManualFanTests
 
         Harness.Scenario("Policy_ZeroRpm_MinSpinHold", _ =>
         {
-            var holdBlend = new FanBlend(Window: 1, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 3);
+            var holdBlend = new FanBlend(Window: 1, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 3, MaxDuty: 70, MaxStepUp: 100, MaxStepDown: 100);
             var p = new ManualFanPolicy();
             Harness.AssertEqual(30, p.Next(80, 40, 1, holdBlend, DualCurve).Duty![0], "tick 1: spin up");
             Harness.AssertEqual(20, p.Next(60, 40, 1, holdBlend, DualCurve).Duty![0], "tick 2: hold min spin");
@@ -176,16 +176,16 @@ public static class ManualFanTests
 
         Harness.Scenario("Policy_AlderLakeMicroSpikeRejected_FastAttackBypassed", _ =>
         {
-            var smoothBlend = new FanBlend(Window: 4, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 0);
+            var smoothBlend = new FanBlend(Window: 4, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 0, MaxDuty: 70, MaxStepUp: 100, MaxStepDown: 100);
             var p = new ManualFanPolicy();
             p.Next(50, 40, 1, smoothBlend, DualCurve);
             p.Next(50, 40, 1, smoothBlend, DualCurve);
             p.Next(50, 40, 1, smoothBlend, DualCurve);
             // Single 1s spike to 82C -> 4-tick avg is 58C < 80C -> fan stays at 0%
             Harness.AssertEqual(0, p.Next(82, 40, 1, smoothBlend, DualCurve).Duty![0], "1s 82C spike rejected");
-            // Heavy sustained jump to 91C (>= CpuFastAttackTemp 90C) -> bypasses averaging immediately
+            // Heavy sustained jump to 91C (>= CpuFastAttackTemp 90C) -> bypasses averaging immediately, capped at 70%
             int fastDuty = p.Next(91, 40, 1, smoothBlend, DualCurve).Duty![0];
-            Harness.Assert(fastDuty >= 75, $"fast-attack at 91C expected >= 75%, got {fastDuty}%");
+            Harness.AssertEqual(70, fastDuty, "fast-attack at 91C capped at 70%");
         });
 
         Harness.Scenario("Policy_AsymmetricThresholds_IndependentSensors", _ =>
@@ -223,22 +223,37 @@ public static class ManualFanTests
 
         Harness.Scenario("Policy_OverheatPerSensor_InstantaneousCpu95_Gpu85", _ =>
         {
-            var smoothBlend = new FanBlend(Window: 4, Shift: 0, Avg: -1);
+            var smoothBlend = new FanBlend(Window: 4, Shift: 0, Avg: -1, MaxDuty: 70, MaxStepUp: 100, MaxStepDown: 100);
             var p = new ManualFanPolicy();
             p.Next(40, 40, 2, smoothBlend, DualCurve);
             p.Next(40, 40, 2, smoothBlend, DualCurve);
             p.Next(40, 40, 2, smoothBlend, DualCurve);
 
-            // Instantaneous CPU 95C triggers 100% on both fans immediately despite cold history
-            Harness.AssertEqual("100,100", string.Join(",", p.Next(95, 40, 2, smoothBlend, DualCurve).Duty!), "CPU 95C overheat");
+            // Instantaneous CPU 95C triggers MaxDuty (70%) on both fans despite cold history
+            Harness.AssertEqual("70,70", string.Join(",", p.Next(95, 40, 2, smoothBlend, DualCurve).Duty!), "CPU 95C overheat capped at 70%");
             Harness.Assert(p.Overheat, "overheat latched");
 
             // GPU at 80C (>= GpuOverheatOff 78C) keeps overheat latched even when CPU cools to 60C
-            Harness.AssertEqual("100,100", string.Join(",", p.Next(60, 80, 2, smoothBlend, DualCurve).Duty!), "GPU 80C holds overheat");
+            Harness.AssertEqual("70,70", string.Join(",", p.Next(60, 80, 2, smoothBlend, DualCurve).Duty!), "GPU 80C holds overheat at 70%");
 
             // Both under clear thresholds (CPU < 88C and GPU < 78C) -> overheat clears
             p.Next(60, 77, 2, smoothBlend, DualCurve);
             Harness.Assert(!p.Overheat, "overheat cleared below 88C/78C");
+        });
+
+        Harness.Scenario("Policy_GradualRampAnd70PercentCap", _ =>
+        {
+            var gradual = new FanBlend(Window: 1, Shift: 0, Avg: -1, ZeroHysteresis: 8, MinSpinSeconds: 0, MaxDuty: 70, MaxStepUp: 8, MaxStepDown: 6);
+            var p = new ManualFanPolicy();
+            // Even on sudden 95C overheat from 0%, fan starts gently at 20% and steps +8%/s up to 70% max
+            Harness.AssertEqual(20, p.Next(95, 40, 1, gradual, DualCurve).Duty![0], "tick 1: gentle 20% start");
+            Harness.AssertEqual(28, p.Next(95, 40, 1, gradual, DualCurve).Duty![0], "tick 2: +8% -> 28%");
+            Harness.AssertEqual(36, p.Next(95, 40, 1, gradual, DualCurve).Duty![0], "tick 3: +8% -> 36%");
+            for (int i = 0; i < 6; i++)
+                p.Next(95, 40, 1, gradual, DualCurve);
+            Harness.AssertEqual(70, p.Next(95, 40, 1, gradual, DualCurve).Duty![0], "caps at 70% max");
+            // Cooling down ramps smoothly -6%/s before stopping at 0%
+            Harness.AssertEqual(64, p.Next(50, 40, 1, gradual, DualCurve).Duty![0], "cool tick 1: -6% -> 64%");
         });
 
         Harness.Scenario("Policy_CpuTempLost_GiveBackOnThird", _ =>
